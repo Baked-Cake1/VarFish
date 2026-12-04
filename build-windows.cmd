@@ -78,7 +78,7 @@ if errorlevel 1 goto :failed
 
 echo.
 echo Building the large-board Fairy-Stockfish engine...
-cl.exe /nologo /std:c++17 /O2 /EHsc /MT /DNDEBUG /DWIN32 /D_WINDOWS /DIS_64BIT /DLARGEBOARDS /DNNUE_EMBEDDING_OFF /DNO_PREFETCH /I"%ROOT%\src" /Fo"%OBJ%\\" /Fe"%OUT%\fairy-stockfish-largeboards.exe" %SOURCES%
+cl.exe /nologo /std:c++17 /O2 /EHsc /MT /DNDEBUG /DWIN32 /D_WINDOWS /DLARGEBOARDS /DNNUE_EMBEDDING_OFF /DNO_PREFETCH /I"%ROOT%\src" /Fo"%OBJ%\\" /Fe"%OUT%\fairy-stockfish-largeboards.exe" %SOURCES%
 if errorlevel 1 (
     popd
     echo Engine build failed.
