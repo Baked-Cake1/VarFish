@@ -162,13 +162,15 @@ pushd "%ROOT%\src"
 if errorlevel 1 exit /b 1
 echo.
 echo Building the large-board Fairy-Stockfish engine...
-cl.exe /nologo /std:c++17 /O2 /EHsc /MT /DNDEBUG /DWIN32 /D_WINDOWS /DLARGEBOARDS /DNNUE_EMBEDDING_OFF /DNO_PREFETCH /I"%ROOT%\src" /Fo"%OBJ%\\" /Fe"%OUT%\fairy-stockfish-largeboards.exe" %SOURCES%
+cl.exe /nologo /std:c++17 /O2 /EHsc /MT /DNDEBUG /DWIN32 /D_WINDOWS /DLARGEBOARDS /DNNUE_EMBEDDING_OFF /DNO_PREFETCH /I"%ROOT%\src" /Fo"%OBJ%\\" /Fe"%OUT%\fairy-stockfish-largeboards.staged.exe" %SOURCES%
 set "BUILD_RC=%ERRORLEVEL%"
 popd
 if not "%BUILD_RC%"=="0" (
     echo Engine build failed.
     exit /b 1
 )
+call :publish_executable "%OUT%\fairy-stockfish-largeboards.staged.exe" "%OUT%\fairy-stockfish-largeboards.exe" Engine
+if errorlevel 1 exit /b 1
 exit /b 0
 
 :build_gui
@@ -176,14 +178,34 @@ pushd "%ROOT%"
 if errorlevel 1 exit /b 1
 echo.
 echo Building the Fairy-Stockfish graphical interface...
-cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /I"%ROOT%\src" /Fe"%OUT%\Fairy-Stockfish-GUI.exe" gui\FairyStockfishGui.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib
+cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /I"%ROOT%\src" /Fe"%OUT%\Fairy-Stockfish-GUI.staged.exe" gui\FairyStockfishGui.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib
 set "BUILD_RC=%ERRORLEVEL%"
 popd
 if not "%BUILD_RC%"=="0" (
     echo GUI build failed.
     exit /b 1
 )
+call :publish_executable "%OUT%\Fairy-Stockfish-GUI.staged.exe" "%OUT%\Fairy-Stockfish-GUI.exe" GUI
+if errorlevel 1 exit /b 1
 exit /b 0
+
+:publish_executable
+set "STAGED_EXE=%~1"
+set "FINAL_EXE=%~2"
+set "COMPONENT=%~3"
+move /y "%STAGED_EXE%" "%FINAL_EXE%" >nul 2>nul
+if not errorlevel 1 exit /b 0
+echo.
+echo The %COMPONENT% was built, but its old executable appears to be in use.
+echo Close every running Fairy-Stockfish GUI or engine window, then press a key to retry.
+pause >nul
+move /y "%STAGED_EXE%" "%FINAL_EXE%" >nul 2>nul
+if not errorlevel 1 exit /b 0
+echo Could not replace the old executable.
+echo The completed build is still available at:
+echo   %STAGED_EXE%
+echo Close the application using the old executable and run this script again.
+exit /b 1
 
 :append_source
 if /i "%~nx1"=="pyffish.cpp" exit /b 0
