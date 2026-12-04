@@ -24,6 +24,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cwctype>
@@ -123,8 +124,13 @@ std::wstring g_lastTo;
 bool g_flipped = false;
 
 RECT g_boardRect = {0, 0, 0, 0};
+RECT g_evalBarRect = {0, 0, 0, 0};
 RECT g_handRect = {0, 0, 0, 0};
 int g_square = 64;
+double g_evalCpWhite = 0.0;
+int g_evalMateWhite = 0;
+bool g_evalValid = false;
+bool g_evalIsMate = false;
 
 HFONT g_uiFont = nullptr;
 HFONT g_headingFont = nullptr;
@@ -643,6 +649,10 @@ void refreshPosition() {
 
     g_legalMoves.clear();
     g_checkers.clear();
+    g_evalCpWhite = 0.0;
+    g_evalMateWhite = 0;
+    g_evalValid = false;
+    g_evalIsMate = false;
     g_awaitingPerft = true;
     g_gameOver = false;
     g_selected = -1;
@@ -1044,12 +1054,21 @@ void handleEngineLine(const std::string& line) {
                 std::string type, value;
                 iss >> type >> value;
                 if (type == "cp") {
+                    int cp = std::atoi(value.c_str());
+                    g_evalCpWhite = g_whiteToMove ? cp : -cp;
+                    g_evalIsMate = false;
+                    g_evalValid = true;
                     char buffer[64];
-                    std::snprintf(buffer, sizeof(buffer), "%+.2f", std::atoi(value.c_str()) / 100.0);
+                    std::snprintf(buffer, sizeof(buffer), "%+.2f", g_evalCpWhite / 100.0);
                     score = buffer;
                 } else if (type == "mate") {
-                    score = "mate " + value;
+                    int mate = std::atoi(value.c_str());
+                    g_evalMateWhite = g_whiteToMove ? mate : -mate;
+                    g_evalIsMate = true;
+                    g_evalValid = true;
+                    score = "mate " + std::to_string(g_evalMateWhite);
                 }
+                InvalidateRect(g_hwnd, nullptr, FALSE);
             } else if (token == "pv") {
                 iss >> pv;
                 break;
@@ -1284,6 +1303,68 @@ void drawRoundedSurface(HDC dc, const RECT& rect, COLORREF fill, COLORREF outlin
     DeleteObject(pen);
 }
 
+std::wstring evaluationLabel() {
+    if (!g_evalValid)
+        return L"--";
+    if (g_evalIsMate) {
+        if (g_evalMateWhite > 0)
+            return L"M" + std::to_wstring(g_evalMateWhite);
+        if (g_evalMateWhite < 0)
+            return L"-M" + std::to_wstring(-g_evalMateWhite);
+        return L"M0";
+    }
+
+    char value[32];
+    std::snprintf(value, sizeof(value), "%+.2f", g_evalCpWhite / 100.0);
+    return widen(value);
+}
+
+void drawEvaluationBar(HDC dc) {
+    if (g_evalBarRect.right <= g_evalBarRect.left || g_evalBarRect.bottom <= g_evalBarRect.top)
+        return;
+
+    double whiteShare = 0.5;
+    if (g_evalValid) {
+        if (g_evalIsMate)
+            whiteShare = g_evalMateWhite > 0 ? 1.0 : g_evalMateWhite < 0 ? 0.0 : 0.5;
+        else
+            whiteShare = 0.5 + 0.5 * std::tanh(g_evalCpWhite / 400.0);
+    }
+
+    RECT inner = g_evalBarRect;
+    InflateRect(&inner, -2, -2);
+    HBRUSH blackBrush = CreateSolidBrush(RGB(31, 38, 48));
+    FillRect(dc, &inner, blackBrush);
+    DeleteObject(blackBrush);
+
+    int fillHeight = static_cast<int>((inner.bottom - inner.top) * whiteShare + 0.5);
+    if (fillHeight > 0) {
+        RECT whitePart = {inner.left, inner.top, inner.right, inner.top + fillHeight};
+        HBRUSH whiteBrush = CreateSolidBrush(RGB(224, 230, 229));
+        FillRect(dc, &whitePart, whiteBrush);
+        DeleteObject(whiteBrush);
+    }
+
+    HPEN borderPen = CreatePen(PS_SOLID, 1, THEME_BORDER);
+    HGDIOBJ oldPen = SelectObject(dc, borderPen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    RoundRect(dc, g_evalBarRect.left, g_evalBarRect.top,
+              g_evalBarRect.right, g_evalBarRect.bottom, 6, 6);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(borderPen);
+
+    RECT label = {g_evalBarRect.left - 25, g_evalBarRect.top - 24,
+                  g_evalBarRect.right + 25, g_evalBarRect.top - 3};
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, THEME_TEXT);
+    HGDIOBJ oldFont = SelectObject(dc, g_moveFont);
+    std::wstring text = evaluationLabel();
+    DrawTextW(dc, text.c_str(), -1, &label,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
+
 std::wstring controlText(HWND hwnd) {
     int length = GetWindowTextLengthW(hwnd);
     std::wstring text(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
@@ -1477,10 +1558,12 @@ void onPaint() {
 
     if (g_boardRect.right > g_boardRect.left && g_boardRect.bottom > g_boardRect.top) {
         RECT boardPanel = g_boardRect;
+        boardPanel.right = g_evalBarRect.right;
         InflateRect(&boardPanel, 10, 10);
         drawRoundedSurface(memory, boardPanel, THEME_HEADER, THEME_BORDER, 12);
     }
     drawBoard(memory);
+    drawEvaluationBar(memory);
 
     BitBlt(hdc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
     SelectObject(memory, oldBitmap);
@@ -1520,17 +1603,23 @@ void layout() {
     int areaY = toolbarHeight + handHeight + 10;
     int areaWidth = std::max(100, width - rightWidth - 36);
     int areaHeight = std::max(100, height - toolbarHeight - handHeight - statusHeight - 30);
+    const int evalGutter = 28;
+    int boardAreaWidth = std::max(80, areaWidth - evalGutter);
 
-    int square = std::min(areaWidth / g_files, areaHeight / g_ranks);
+    int square = std::min(boardAreaWidth / g_files, areaHeight / g_ranks);
     square = std::max(20, std::min(square, 110));
     g_square = square;
 
     int boardWidth = square * g_files;
     int boardHeight = square * g_ranks;
-    g_boardRect.left = areaX + (areaWidth - boardWidth) / 2;
+    g_boardRect.left = areaX + (boardAreaWidth - boardWidth) / 2;
     g_boardRect.top = areaY + (areaHeight - boardHeight) / 2;
     g_boardRect.right = g_boardRect.left + boardWidth;
     g_boardRect.bottom = g_boardRect.top + boardHeight;
+    g_evalBarRect.left = g_boardRect.right + 7;
+    g_evalBarRect.top = g_boardRect.top;
+    g_evalBarRect.right = g_evalBarRect.left + 14;
+    g_evalBarRect.bottom = g_boardRect.bottom;
 
     g_handRect.left = areaX;
     g_handRect.top = toolbarHeight + 2;
