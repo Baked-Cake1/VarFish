@@ -17,6 +17,8 @@ src/-lstdc++.res
 
 
 # Build/test artifacts
+/build/
+*.obj
 *.exe
 tests/syzygy
 
