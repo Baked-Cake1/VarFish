@@ -530,28 +530,34 @@ bool humanControlsSide() {
     return true;
 }
 
+std::wstring variantDisplayName(const std::string& variant) {
+    return variant == "chess" ? L"Classical Chess" : widen(variant);
+}
+
 std::wstring selectedVariant() {
     int sel = static_cast<int>(SendMessageW(g_variant, CB_GETCURSEL, 0, 0));
-    if (sel < 0)
+    if (sel < 0 || sel >= static_cast<int>(g_variantList.size()))
         return L"chess";
-    int len = static_cast<int>(SendMessageW(g_variant, CB_GETLBTEXTLEN, sel, 0));
-    if (len <= 0)
-        return L"chess";
-    // CB_GETLBTEXT writes a terminating NUL in addition to the characters.
-    std::wstring text(static_cast<size_t>(len) + 1, L'\0');
-    SendMessageW(g_variant, CB_GETLBTEXT, sel, reinterpret_cast<LPARAM>(&text[0]));
-    text.resize(static_cast<size_t>(len));
-    return text;
+    // Keep the display label separate from the identifier Fairy-Stockfish expects.
+    return widen(g_variantList[sel]);
 }
 
 void populateVariants() {
+    // Chess is the always-available built-in, and should be the first choice
+    // even when UCI lists variants in a different order.
+    auto chess = std::find(g_variantList.begin(), g_variantList.end(), "chess");
+    if (chess == g_variantList.end())
+        g_variantList.insert(g_variantList.begin(), "chess");
+    else if (chess != g_variantList.begin())
+        std::rotate(g_variantList.begin(), chess, chess + 1);
+
     std::wstring previous = g_variantName;
     SendMessageW(g_variant, CB_RESETCONTENT, 0, 0);
     int select = -1;
     for (int i = 0; i < static_cast<int>(g_variantList.size()); ++i) {
-        std::wstring name = widen(g_variantList[i]);
-        SendMessageW(g_variant, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(name.c_str()));
-        if (name == previous)
+        std::wstring label = variantDisplayName(g_variantList[i]);
+        SendMessageW(g_variant, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        if (widen(g_variantList[i]) == previous)
             select = i;
     }
     if (select < 0) {
@@ -562,11 +568,10 @@ void populateVariants() {
             }
         }
     }
-    if (select < 0 && !g_variantList.empty())
+    if (select < 0)
         select = 0;
     SendMessageW(g_variant, CB_SETCURSEL, select, 0);
-    if (select >= 0)
-        g_variantName = widen(g_variantList[select]);
+    g_variantName = widen(g_variantList[select]);
 }
 
 void updateLastMove() {
