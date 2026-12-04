@@ -126,10 +126,27 @@ RECT g_handRect = {0, 0, 0, 0};
 int g_square = 64;
 
 HFONT g_uiFont = nullptr;
+HFONT g_headingFont = nullptr;
+HFONT g_moveFont = nullptr;
 HFONT g_pieceFont = nullptr;
 HFONT g_letterFont = nullptr;
 HFONT g_coordFont = nullptr;
 int g_pieceFontSize = 0;
+
+HBRUSH g_backgroundBrush = nullptr;
+HBRUSH g_headerBrush = nullptr;
+HBRUSH g_surfaceBrush = nullptr;
+HBRUSH g_inputBrush = nullptr;
+
+constexpr COLORREF THEME_BACKGROUND = RGB(17, 23, 31);
+constexpr COLORREF THEME_HEADER = RGB(24, 32, 42);
+constexpr COLORREF THEME_SURFACE = RGB(31, 41, 53);
+constexpr COLORREF THEME_INPUT = RGB(21, 29, 39);
+constexpr COLORREF THEME_BORDER = RGB(49, 63, 78);
+constexpr COLORREF THEME_TEXT = RGB(228, 236, 242);
+constexpr COLORREF THEME_MUTED = RGB(143, 160, 176);
+constexpr COLORREF THEME_ACCENT = RGB(69, 205, 183);
+constexpr COLORREF THEME_ACCENT_DARK = RGB(28, 112, 105);
 
 std::vector<HWND> g_handButtons;
 std::vector<wchar_t> g_handButtonChars;
@@ -908,8 +925,8 @@ void onPerftDone() {
             if (entry.second > 1)
                 label += L" x" + std::to_wstring(entry.second);
             HWND button = CreateWindowExW(
-                0, L"BUTTON", label.c_str(), WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                0, 0, 56, 26, g_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id++)),
+                0, L"BUTTON", label.c_str(), WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                0, 0, 56, 30, g_hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(id++)),
                 g_inst, nullptr);
             SendMessageW(button, WM_SETFONT, reinterpret_cast<WPARAM>(g_uiFont), TRUE);
             g_handButtons.push_back(button);
@@ -1154,7 +1171,7 @@ void drawBoard(HDC dc) {
 
     RECT border = g_boardRect;
     InflateRect(&border, 3, 3);
-    HBRUSH borderBrush = CreateSolidBrush(RGB(70, 50, 30));
+    HBRUSH borderBrush = CreateSolidBrush(THEME_BORDER);
     FrameRect(dc, &border, borderBrush);
     DeleteObject(borderBrush);
 
@@ -1171,13 +1188,13 @@ void drawBoard(HDC dc) {
             };
 
             bool dark = ((file + rank) & 1) == 0;
-            COLORREF color = dark ? RGB(181, 136, 99) : RGB(240, 217, 181);
+            COLORREF color = dark ? RGB(56, 76, 83) : RGB(188, 204, 195);
             std::string name = squareName(file, rank);
 
             if (widen(name) == g_lastFrom || widen(name) == g_lastTo)
-                color = dark ? RGB(170, 162, 58) : RGB(225, 222, 110);
+                color = dark ? RGB(104, 129, 82) : RGB(201, 216, 133);
             if (g_selected == rank * g_files + file)
-                color = RGB(106, 168, 209);
+                color = RGB(91, 177, 166);
 
             HBRUSH brush = CreateSolidBrush(color);
             FillRect(dc, &cellRect, brush);
@@ -1197,7 +1214,7 @@ void drawBoard(HDC dc) {
                 int radius = std::max(4, square / 8);
                 int cx = (cellRect.left + cellRect.right) / 2;
                 int cy = (cellRect.top + cellRect.bottom) / 2;
-                HBRUSH dot = CreateSolidBrush(RGB(50, 110, 60));
+                HBRUSH dot = CreateSolidBrush(RGB(51, 155, 128));
                 HGDIOBJ oldBrush = SelectObject(dc, dot);
                 HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
                 Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
@@ -1233,6 +1250,168 @@ void drawBoard(HDC dc) {
     }
 }
 
+void drawRoundedSurface(HDC dc, const RECT& rect, COLORREF fill, COLORREF outline, int radius = 8) {
+    HBRUSH brush = CreateSolidBrush(fill);
+    HPEN pen = CreatePen(PS_SOLID, 1, outline);
+    HGDIOBJ oldBrush = SelectObject(dc, brush);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    RoundRect(dc, rect.left, rect.top, rect.right, rect.bottom, radius, radius);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(brush);
+    DeleteObject(pen);
+}
+
+std::wstring controlText(HWND hwnd) {
+    int length = GetWindowTextLengthW(hwnd);
+    std::wstring text(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
+    GetWindowTextW(hwnd, text.data(), length + 1);
+    text.resize(static_cast<size_t>(std::max(0, length)));
+    return text;
+}
+
+void drawOwnerItem(const DRAWITEMSTRUCT* item) {
+    if (!item || !item->hwndItem)
+        return;
+    HDC dc = item->hDC;
+    RECT rect = item->rcItem;
+    int id = GetDlgCtrlID(item->hwndItem);
+
+    if (id == IDC_STATUS) {
+        FillRect(dc, &rect, g_surfaceBrush);
+        HPEN pen = CreatePen(PS_SOLID, 1, THEME_BORDER);
+        HGDIOBJ oldPen = SelectObject(dc, pen);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Rectangle(dc, rect.left, rect.top, rect.right, rect.bottom);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(pen);
+
+        int diameter = 8;
+        int cy = (rect.top + rect.bottom) / 2;
+        HBRUSH dot = CreateSolidBrush(g_engineReady ? THEME_ACCENT : RGB(220, 165, 83));
+        HGDIOBJ old = SelectObject(dc, dot);
+        Ellipse(dc, rect.left + 13, cy - diameter / 2, rect.left + 13 + diameter,
+                cy + diameter / 2);
+        SelectObject(dc, old);
+        DeleteObject(dot);
+
+        RECT textRect = rect;
+        textRect.left += 34;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, THEME_TEXT);
+        HGDIOBJ oldFont = SelectObject(dc, g_uiFont);
+        std::wstring text = controlText(item->hwndItem);
+        DrawTextW(dc, text.c_str(), -1, &textRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        return;
+    }
+
+    if (id == IDC_MOVE_LIST) {
+        if (item->itemID == static_cast<UINT>(-1)) {
+            FillRect(dc, &rect, g_surfaceBrush);
+            return;
+        }
+        bool selected = (item->itemState & ODS_SELECTED) != 0;
+        COLORREF fill = selected ? RGB(38, 77, 81) : THEME_SURFACE;
+        HBRUSH brush = CreateSolidBrush(fill);
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+
+        if (selected) {
+            RECT stripe = {rect.left, rect.top + 5, rect.left + 3, rect.bottom - 5};
+            HBRUSH accent = CreateSolidBrush(THEME_ACCENT);
+            FillRect(dc, &stripe, accent);
+            DeleteObject(accent);
+        }
+        int length = static_cast<int>(SendMessageW(item->hwndItem, LB_GETTEXTLEN, item->itemID, 0));
+        std::wstring text(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
+        SendMessageW(item->hwndItem, LB_GETTEXT, item->itemID,
+                     reinterpret_cast<LPARAM>(text.data()));
+        text.resize(static_cast<size_t>(std::max(0, length)));
+        RECT textRect = rect;
+        textRect.left += 14;
+        textRect.right -= 8;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, selected ? THEME_ACCENT : THEME_TEXT);
+        HGDIOBJ oldFont = SelectObject(dc, g_moveFont);
+        DrawTextW(dc, text.c_str(), -1, &textRect,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        SelectObject(dc, oldFont);
+        return;
+    }
+
+    if (id == IDC_VARIANT || id == IDC_MODE) {
+        bool disabled = (item->itemState & ODS_DISABLED) != 0;
+        bool selected = (item->itemState & ODS_SELECTED) != 0;
+        COLORREF fill = selected ? RGB(45, 61, 75) : THEME_INPUT;
+        HBRUSH brush = CreateSolidBrush(fill);
+        FillRect(dc, &rect, brush);
+        DeleteObject(brush);
+
+        UINT comboIndex = item->itemID;
+        if (comboIndex == static_cast<UINT>(-1))
+            comboIndex = static_cast<UINT>(SendMessageW(item->hwndItem, CB_GETCURSEL, 0, 0));
+        if (comboIndex != static_cast<UINT>(-1)) {
+            int length = static_cast<int>(SendMessageW(item->hwndItem, CB_GETLBTEXTLEN,
+                                                       comboIndex, 0));
+            std::wstring text(static_cast<size_t>(std::max(0, length)) + 1, L'\0');
+            SendMessageW(item->hwndItem, CB_GETLBTEXT, comboIndex,
+                         reinterpret_cast<LPARAM>(text.data()));
+            text.resize(static_cast<size_t>(std::max(0, length)));
+            RECT textRect = rect;
+            textRect.left += 12;
+            textRect.right -= 28;
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, disabled ? THEME_MUTED : THEME_TEXT);
+            HGDIOBJ oldFont = SelectObject(dc, g_uiFont);
+            DrawTextW(dc, text.c_str(), -1, &textRect,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+            SelectObject(dc, oldFont);
+        }
+
+        // A compact custom chevron replaces the native combo-box arrow.
+        if (item->itemID == static_cast<UINT>(-1) || (item->itemState & ODS_COMBOBOXEDIT)) {
+            int cx = rect.right - 15;
+            int cy = (rect.top + rect.bottom) / 2;
+            HPEN pen = CreatePen(PS_SOLID, 2, THEME_MUTED);
+            HGDIOBJ oldPen = SelectObject(dc, pen);
+            MoveToEx(dc, cx - 4, cy - 2, nullptr);
+            LineTo(dc, cx, cy + 2);
+            LineTo(dc, cx + 4, cy - 2);
+            SelectObject(dc, oldPen);
+            DeleteObject(pen);
+        }
+        return;
+    }
+
+    bool primary = id == IDC_NEW || id == IDC_ENGINE_MOVE || id == IDC_MOVE_PLAY;
+    bool disabled = (item->itemState & ODS_DISABLED) != 0;
+    bool pressed = (item->itemState & ODS_SELECTED) != 0;
+    bool hot = (item->itemState & ODS_HOTLIGHT) != 0;
+    COLORREF fill = primary ? (pressed ? THEME_ACCENT_DARK : THEME_ACCENT)
+                            : (pressed ? RGB(44, 59, 72) : hot ? RGB(39, 52, 66) : THEME_SURFACE);
+    COLORREF outline = primary ? THEME_ACCENT : THEME_BORDER;
+    if (disabled) {
+        fill = RGB(37, 45, 55);
+        outline = RGB(45, 54, 64);
+    }
+    InflateRect(&rect, -2, -2);
+    drawRoundedSurface(dc, rect, fill, outline, 9);
+
+    std::wstring text = controlText(item->hwndItem);
+    RECT textRect = rect;
+    textRect.left += 5;
+    textRect.right -= 5;
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, disabled ? THEME_MUTED : primary ? THEME_BACKGROUND : THEME_TEXT);
+    HGDIOBJ oldFont = SelectObject(dc, g_uiFont);
+    DrawTextW(dc, text.c_str(), -1, &textRect,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
+}
+
 void onPaint() {
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(g_hwnd, &ps);
@@ -1243,10 +1422,42 @@ void onPaint() {
     HBITMAP bitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
     HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
 
-    HBRUSH background = CreateSolidBrush(GetSysColor(COLOR_BTNFACE));
-    FillRect(memory, &client, background);
-    DeleteObject(background);
+    FillRect(memory, &client, g_backgroundBrush);
 
+    RECT header = {0, 0, client.right, 112};
+    HBRUSH headerBrush = CreateSolidBrush(THEME_HEADER);
+    FillRect(memory, &header, headerBrush);
+    DeleteObject(headerBrush);
+    RECT divider = {0, 111, client.right, 113};
+    HBRUSH accentBrush = CreateSolidBrush(THEME_ACCENT_DARK);
+    FillRect(memory, &divider, accentBrush);
+    DeleteObject(accentBrush);
+
+    const int sidebarWidth = 250;
+    RECT sidebar = {client.right - sidebarWidth + 8, 118, client.right - 8, client.bottom - 48};
+    drawRoundedSurface(memory, sidebar, THEME_HEADER, THEME_BORDER, 12);
+
+    SetBkMode(memory, TRANSPARENT);
+    SetTextColor(memory, THEME_MUTED);
+    HGDIOBJ oldFont = SelectObject(memory, g_headingFont);
+    RECT boardHeading = {20, 114, client.right - sidebarWidth - 12, 134};
+    DrawTextW(memory, L"BOARD  /  POSITION", -1, &boardHeading,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    RECT historyHeading = {client.right - sidebarWidth + 22, 120, client.right - 18, 140};
+    DrawTextW(memory, L"MOVE HISTORY", -1, &historyHeading,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    std::wstring plyLabel = std::to_wstring(g_moves.size()) + L" PLY";
+    RECT plyRect = {client.right - 88, 120, client.right - 22, 140};
+    SetTextColor(memory, THEME_ACCENT);
+    DrawTextW(memory, plyLabel.c_str(), -1, &plyRect,
+              DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(memory, oldFont);
+
+    if (g_boardRect.right > g_boardRect.left && g_boardRect.bottom > g_boardRect.top) {
+        RECT boardPanel = g_boardRect;
+        InflateRect(&boardPanel, 10, 10);
+        drawRoundedSurface(memory, boardPanel, THEME_HEADER, THEME_BORDER, 12);
+    }
     drawBoard(memory);
 
     BitBlt(hdc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
@@ -1263,8 +1474,8 @@ void layoutHandButtons() {
     int x = g_handRect.left;
     int y = g_handRect.top;
     for (HWND button : g_handButtons) {
-        MoveWindow(button, x, y, 56, 26, TRUE);
-        x += 62;
+        MoveWindow(button, x, y, 64, 30, TRUE);
+        x += 70;
     }
 }
 
@@ -1274,18 +1485,18 @@ void layout() {
     int width = client.right;
     int height = client.bottom;
 
-    const int statusHeight = 24;
-    const int toolbarHeight = 72;
-    const int rightWidth = 230;
-    int handHeight = g_handButtons.empty() ? 0 : 36;
+    const int statusHeight = 38;
+    const int toolbarHeight = 132;
+    const int rightWidth = 250;
+    int handHeight = g_handButtons.empty() ? 0 : 38;
 
-    MoveWindow(g_status, 0, height - statusHeight, width, statusHeight, TRUE);
-    MoveWindow(g_moveList, width - rightWidth + 10, toolbarHeight + 10,
-               rightWidth - 20, height - toolbarHeight - statusHeight - 20, TRUE);
+    MoveWindow(g_status, 14, height - statusHeight + 2, width - 28, statusHeight - 8, TRUE);
+    MoveWindow(g_moveList, width - rightWidth + 16, 142,
+               rightWidth - 32, height - 142 - statusHeight - 20, TRUE);
 
-    int areaX = 10;
+    int areaX = 14;
     int areaY = toolbarHeight + handHeight + 10;
-    int areaWidth = std::max(100, width - rightWidth - 30);
+    int areaWidth = std::max(100, width - rightWidth - 36);
     int areaHeight = std::max(100, height - toolbarHeight - handHeight - statusHeight - 30);
 
     int square = std::min(areaWidth / g_files, areaHeight / g_ranks);
@@ -1312,7 +1523,19 @@ void layout() {
 // Window procedure
 // ---------------------------------------------------------------------------
 void createControls(HWND hwnd) {
-    g_uiFont = static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+    g_uiFont = CreateFontW(-16, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+                           DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                           CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_headingFont = CreateFontW(-12, 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                                DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                                CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_moveFont = CreateFontW(-15, 0, 0, 0, FW_MEDIUM, FALSE, FALSE, FALSE,
+                             DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                             CLEARTYPE_QUALITY, FIXED_PITCH | FF_MODERN, L"Consolas");
+    g_backgroundBrush = CreateSolidBrush(THEME_BACKGROUND);
+    g_headerBrush = CreateSolidBrush(THEME_HEADER);
+    g_surfaceBrush = CreateSolidBrush(THEME_SURFACE);
+    g_inputBrush = CreateSolidBrush(THEME_INPUT);
 
     auto makeControl = [&](DWORD exStyle, const wchar_t* cls, const wchar_t* text,
                            DWORD style, int id) {
@@ -1324,24 +1547,33 @@ void createControls(HWND hwnd) {
         return control;
     };
 
-    makeControl(0, L"STATIC", L"Variant:", SS_LEFT, -1);
-    g_variant = makeControl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST | WS_VSCROLL, IDC_VARIANT);
-    makeControl(0, L"STATIC", L"Mode:", SS_LEFT, -1);
-    g_mode = makeControl(0, L"COMBOBOX", L"", CBS_DROPDOWNLIST, IDC_MODE);
-    makeControl(0, L"BUTTON", L"New game", BS_PUSHBUTTON, IDC_NEW);
-    makeControl(0, L"BUTTON", L"Undo", BS_PUSHBUTTON, IDC_UNDO);
-    makeControl(0, L"BUTTON", L"Flip board", BS_PUSHBUTTON, IDC_FLIP);
-    makeControl(0, L"BUTTON", L"Engine move", BS_PUSHBUTTON, IDC_ENGINE_MOVE);
-    makeControl(0, L"STATIC", L"Move:", SS_LEFT, -1);
-    g_moveEdit = makeControl(WS_EX_CLIENTEDGE, L"EDIT", L"", ES_AUTOHSCROLL, IDC_MOVE_EDIT);
-    makeControl(0, L"BUTTON", L"Play", BS_PUSHBUTTON, IDC_MOVE_PLAY);
-    makeControl(0, L"STATIC", L"Think time (ms):", SS_LEFT, -1);
-    g_timeEdit = makeControl(WS_EX_CLIENTEDGE, L"EDIT", L"1000", ES_AUTOHSCROLL | ES_NUMBER, IDC_TIME_EDIT);
-    makeControl(0, L"BUTTON", L"Load variants...", BS_PUSHBUTTON, IDC_LOAD_VARIANTS);
-    g_moveList = makeControl(WS_EX_CLIENTEDGE, L"LISTBOX", L"",
-                             LBS_NOTIFY | WS_VSCROLL | WS_BORDER, IDC_MOVE_LIST);
-    g_status = makeControl(0, L"STATIC", L"Starting engine...", SS_LEFT | SS_CENTERIMAGE | WS_BORDER,
-                           IDC_STATUS);
+    g_variantLabel = makeControl(0, L"STATIC", L"VARIANT", SS_LEFT, -1);
+    g_variant = makeControl(0, L"COMBOBOX", L"",
+                            CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
+                            IDC_VARIANT);
+    g_modeLabel = makeControl(0, L"STATIC", L"PLAY MODE", SS_LEFT, -1);
+    g_mode = makeControl(0, L"COMBOBOX", L"",
+                         CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_TABSTOP,
+                         IDC_MODE);
+    makeControl(0, L"BUTTON", L"New game", BS_OWNERDRAW | WS_TABSTOP, IDC_NEW);
+    makeControl(0, L"BUTTON", L"Undo", BS_OWNERDRAW | WS_TABSTOP, IDC_UNDO);
+    makeControl(0, L"BUTTON", L"Flip board", BS_OWNERDRAW | WS_TABSTOP, IDC_FLIP);
+    makeControl(0, L"BUTTON", L"Engine move", BS_OWNERDRAW | WS_TABSTOP, IDC_ENGINE_MOVE);
+    g_moveLabel = makeControl(0, L"STATIC", L"ENTER A MOVE", SS_LEFT, -1);
+    g_moveEdit = makeControl(0, L"EDIT", L"", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL, IDC_MOVE_EDIT);
+    makeControl(0, L"BUTTON", L"Play", BS_OWNERDRAW | WS_TABSTOP, IDC_MOVE_PLAY);
+    g_timeLabel = makeControl(0, L"STATIC", L"THINK TIME · MS", SS_LEFT, -1);
+    g_timeEdit = makeControl(0, L"EDIT", L"1000", WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL | ES_NUMBER,
+                             IDC_TIME_EDIT);
+    makeControl(0, L"BUTTON", L"Load variants...", BS_OWNERDRAW | WS_TABSTOP, IDC_LOAD_VARIANTS);
+    g_moveList = makeControl(0, L"LISTBOX", L"",
+                             LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
+                             IDC_MOVE_LIST);
+    g_status = makeControl(0, L"STATIC", L"Starting engine...", SS_OWNERDRAW, IDC_STATUS);
+    SendMessageW(g_variantLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    SendMessageW(g_modeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    SendMessageW(g_moveLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
+    SendMessageW(g_timeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
 
     const wchar_t* modes[] = {
         L"You play White",
@@ -1352,27 +1584,32 @@ void createControls(HWND hwnd) {
     for (const wchar_t* mode : modes)
         SendMessageW(g_mode, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(mode));
     SendMessageW(g_mode, CB_SETCURSEL, 0, 0);
+    SendMessageW(g_variant, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 30);
+    SendMessageW(g_variant, CB_SETITEMHEIGHT, 0, 28);
+    SendMessageW(g_mode, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 30);
+    SendMessageW(g_mode, CB_SETITEMHEIGHT, 0, 28);
+    SendMessageW(g_moveList, LB_SETITEMHEIGHT, 0, 34);
 }
 
 void layoutToolbar() {
-    MoveWindow(g_variantLabel, 10, 13, 52, 20, TRUE);
-    MoveWindow(g_variant, 64, 10, 200, 200, TRUE);
+    MoveWindow(g_variantLabel, 12, 9, 200, 15, TRUE);
+    MoveWindow(g_variant, 10, 26, 220, 200, TRUE);
 
-    MoveWindow(g_modeLabel, 274, 13, 42, 20, TRUE);
-    MoveWindow(g_mode, 318, 10, 170, 200, TRUE);
+    MoveWindow(g_modeLabel, 246, 9, 180, 15, TRUE);
+    MoveWindow(g_mode, 244, 26, 190, 200, TRUE);
 
-    MoveWindow(GetDlgItem(g_hwnd, IDC_NEW), 500, 10, 80, 24, TRUE);
-    MoveWindow(GetDlgItem(g_hwnd, IDC_UNDO), 586, 10, 70, 24, TRUE);
-    MoveWindow(GetDlgItem(g_hwnd, IDC_FLIP), 662, 10, 80, 24, TRUE);
-    MoveWindow(GetDlgItem(g_hwnd, IDC_ENGINE_MOVE), 748, 10, 100, 24, TRUE);
+    MoveWindow(GetDlgItem(g_hwnd, IDC_NEW), 448, 26, 94, 34, TRUE);
+    MoveWindow(GetDlgItem(g_hwnd, IDC_UNDO), 550, 26, 76, 34, TRUE);
+    MoveWindow(GetDlgItem(g_hwnd, IDC_FLIP), 634, 26, 92, 34, TRUE);
+    MoveWindow(GetDlgItem(g_hwnd, IDC_ENGINE_MOVE), 734, 26, 118, 34, TRUE);
 
-    MoveWindow(g_moveLabel, 10, 45, 42, 20, TRUE);
-    MoveWindow(g_moveEdit, 54, 42, 100, 24, TRUE);
-    MoveWindow(GetDlgItem(g_hwnd, IDC_MOVE_PLAY), 160, 42, 55, 24, TRUE);
+    MoveWindow(g_moveLabel, 12, 61, 130, 15, TRUE);
+    MoveWindow(g_moveEdit, 10, 78, 128, 28, TRUE);
+    MoveWindow(GetDlgItem(g_hwnd, IDC_MOVE_PLAY), 144, 76, 62, 32, TRUE);
 
-    MoveWindow(g_timeLabel, 227, 45, 105, 20, TRUE);
-    MoveWindow(g_timeEdit, 334, 42, 60, 24, TRUE);
-    MoveWindow(GetDlgItem(g_hwnd, IDC_LOAD_VARIANTS), 406, 42, 120, 24, TRUE);
+    MoveWindow(g_timeLabel, 244, 61, 150, 15, TRUE);
+    MoveWindow(g_timeEdit, 244, 78, 76, 28, TRUE);
+    MoveWindow(GetDlgItem(g_hwnd, IDC_LOAD_VARIANTS), 330, 76, 146, 32, TRUE);
 }
 
 void onCommand(WPARAM wParam, LPARAM lParam) {
@@ -1466,6 +1703,28 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_COMMAND:
             onCommand(wParam, lParam);
             return 0;
+        case WM_DRAWITEM:
+            drawOwnerItem(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
+            return TRUE;
+        case WM_CTLCOLOREDIT: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, THEME_TEXT);
+            SetBkColor(dc, THEME_INPUT);
+            return reinterpret_cast<LRESULT>(g_inputBrush);
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, THEME_MUTED);
+            SetBkColor(dc, THEME_HEADER);
+            SetBkMode(dc, TRANSPARENT);
+            return reinterpret_cast<LRESULT>(g_headerBrush);
+        }
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = reinterpret_cast<HDC>(wParam);
+            SetTextColor(dc, THEME_TEXT);
+            SetBkColor(dc, THEME_SURFACE);
+            return reinterpret_cast<LRESULT>(g_surfaceBrush);
+        }
         case WM_LBUTTONDOWN:
             handleBoardClick(static_cast<short>(LOWORD(lParam)),
                              static_cast<short>(HIWORD(lParam)));
@@ -1500,6 +1759,20 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 DeleteObject(g_letterFont);
             if (g_coordFont)
                 DeleteObject(g_coordFont);
+            if (g_uiFont)
+                DeleteObject(g_uiFont);
+            if (g_headingFont)
+                DeleteObject(g_headingFont);
+            if (g_moveFont)
+                DeleteObject(g_moveFont);
+            if (g_backgroundBrush)
+                DeleteObject(g_backgroundBrush);
+            if (g_headerBrush)
+                DeleteObject(g_headerBrush);
+            if (g_surfaceBrush)
+                DeleteObject(g_surfaceBrush);
+            if (g_inputBrush)
+                DeleteObject(g_inputBrush);
             PostQuitMessage(0);
             return 0;
         default:

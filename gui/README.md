@@ -1,6 +1,6 @@
 # Fairy-Stockfish GUI (Windows)
 
-This repository includes a small native Win32 front end for the Fairy-Stockfish UCI engine. It does not require a separate GUI framework or runtime. The interface supports the engine's configured variants and board dimensions, legal-move highlights, drops, promotions, move entry, undo, board flipping, engine-vs-human play, two-player play, and analysis mode.
+This repository includes a native Win32 front end for the Fairy-Stockfish UCI engine. It does not require a separate GUI framework or runtime. Its dark, custom-drawn interface uses themed controls, a move-history panel, and a high-contrast variant board. It supports the engine's configured variants and board dimensions, legal-move highlights, drops, promotions, move entry, undo, board flipping, engine-vs-human play, two-player play, and analysis mode.
 
 ## Build
 
