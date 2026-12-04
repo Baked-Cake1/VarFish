@@ -56,7 +56,8 @@ enum {
     IDC_LOAD_VARIANTS,
     IDC_MOVE_LIST,
     IDC_STATUS,
-    IDC_HAND_BASE = 2000
+    IDC_HAND_BASE = 2000,
+    IDT_ENGINE_STARTUP = 3001
 };
 
 const UINT WM_APP_ENGINE_LINE = WM_APP + 1;
@@ -275,6 +276,8 @@ std::wstring findEngine() {
 // ---------------------------------------------------------------------------
 // Engine process handling
 // ---------------------------------------------------------------------------
+void shutdownEngine();
+
 void sendEngine(const std::string& command) {
     if (!g_engineIn)
         return;
@@ -363,6 +366,13 @@ bool startEngine() {
     CloseHandle(pi.hThread);
 
     g_readerThread = CreateThread(nullptr, 0, readerThreadProc, nullptr, 0, nullptr);
+    if (!g_readerThread) {
+        MessageBoxW(g_hwnd, L"Failed to start the engine output reader.",
+                    L"Fairy-Stockfish GUI", MB_OK | MB_ICONERROR);
+        shutdownEngine();
+        return false;
+    }
+    SetTimer(g_hwnd, IDT_ENGINE_STARTUP, 20000, nullptr);
 
     // Load the optional variant configuration shipped next to the engine.
     std::wstring variantsPath = g_engineDir + L"\\variants.ini";
@@ -375,6 +385,8 @@ bool startEngine() {
 void shutdownEngine() {
     if (g_shuttingDown)
         return;
+    if (g_hwnd)
+        KillTimer(g_hwnd, IDT_ENGINE_STARTUP);
     g_shuttingDown = true;
 
     if (g_engineIn) {
@@ -512,8 +524,11 @@ void parseVariantOption(const std::string& line) {
 // GUI state helpers
 // ---------------------------------------------------------------------------
 void setStatus(const std::wstring& text) {
-    if (g_status)
+    if (g_status) {
         SetWindowTextW(g_status, text.c_str());
+        // Owner-drawn static controls need an explicit repaint after text changes.
+        InvalidateRect(g_status, nullptr, TRUE);
+    }
 }
 
 int currentMode() {
@@ -572,6 +587,7 @@ void populateVariants() {
         select = 0;
     SendMessageW(g_variant, CB_SETCURSEL, select, 0);
     g_variantName = widen(g_variantList[select]);
+    InvalidateRect(g_variant, nullptr, TRUE);
 }
 
 void updateLastMove() {
@@ -959,6 +975,7 @@ void handleEngineLine(const std::string& line) {
         return;
     }
     if (line == "readyok") {
+        KillTimer(g_hwnd, IDT_ENGINE_STARTUP);
         g_engineReady = true;
         if (!g_started) {
             g_started = true;
@@ -1574,7 +1591,7 @@ void createControls(HWND hwnd) {
     g_moveList = makeControl(0, L"LISTBOX", L"",
                              LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
                              IDC_MOVE_LIST);
-    g_status = makeControl(0, L"STATIC", L"Starting engine...", SS_OWNERDRAW, IDC_STATUS);
+    g_status = makeControl(0, L"STATIC", L"Connecting to Fairy-Stockfish...", SS_OWNERDRAW, IDC_STATUS);
     SendMessageW(g_variantLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
     SendMessageW(g_modeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
     SendMessageW(g_moveLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
@@ -1594,6 +1611,12 @@ void createControls(HWND hwnd) {
     SendMessageW(g_mode, CB_SETITEMHEIGHT, static_cast<WPARAM>(-1), 30);
     SendMessageW(g_mode, CB_SETITEMHEIGHT, 0, 28);
     SendMessageW(g_moveList, LB_SETITEMHEIGHT, 0, 34);
+
+    // Show the built-in chess choice immediately, without waiting for UCI.
+    // The list is replaced with the engine's advertised variants after uciok.
+    g_variantList = {"chess"};
+    g_variantDefault = "chess";
+    populateVariants();
 }
 
 void layoutToolbar() {
@@ -1711,6 +1734,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_DRAWITEM:
             drawOwnerItem(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
+        case WM_TIMER:
+            if (wParam == IDT_ENGINE_STARTUP && !g_engineReady) {
+                KillTimer(hwnd, IDT_ENGINE_STARTUP);
+                setStatus(L"Engine startup timed out. Check the engine executable and variants.ini beside it.");
+            }
+            return 0;
         case WM_CTLCOLOREDIT: {
             HDC dc = reinterpret_cast<HDC>(wParam);
             SetTextColor(dc, THEME_TEXT);
@@ -1748,6 +1777,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         }
         case WM_APP_ENGINE_EXIT:
+            KillTimer(hwnd, IDT_ENGINE_STARTUP);
             g_engineReady = false;
             g_engineThinking = false;
             g_awaitingPerft = false;
