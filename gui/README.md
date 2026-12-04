@@ -10,7 +10,7 @@ From the repository root on Windows, run:
 build-windows.cmd
 ```
 
-The script searches for a Visual Studio C++ x64 toolchain. If none is installed, it downloads the official Visual Studio Build Tools bootstrapper from Microsoft and installs the C++ tools and Windows SDK (internet access and installer approval are required). With no previous executables it builds both the large-board Fairy-Stockfish engine and the GUI into `build\windows\`. If either executable is already present, it asks whether to rebuild the GUI, the engine, both, or cancel. It also places `variants.ini` beside the executables.
+The script searches for a Visual Studio C++ x64 toolchain. If none is installed, it downloads the official Visual Studio Build Tools bootstrapper from Microsoft and installs the C++ tools and Windows SDK (internet access and installer approval are required). With no previous executables it builds both the large-board Fairy-Stockfish engine and the GUI into `build\windows\`. If either executable is already present, it asks whether to rebuild the GUI, the engine, both, or cancel. Rebuilds link to a temporary executable first; if the previous GUI or engine is still running and Windows will not replace it, the script asks you to close the application and retries. It also places `variants.ini` beside the executables.
 
 Launch `build\windows\Fairy-Stockfish-GUI.exe`; it starts the adjacent `fairy-stockfish-largeboards.exe`. If the engine is elsewhere, the GUI offers a file picker. The GUI also offers **Load variants...** for an additional variant configuration file.
 
