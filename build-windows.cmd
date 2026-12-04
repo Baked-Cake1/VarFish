@@ -62,41 +62,26 @@ echo Using C++ compiler:
 where cl.exe
 set "OUT=%ROOT%\build\windows"
 set "OBJ=%OUT%\obj"
+set "BUILD_ENGINE=1"
+set "BUILD_GUI=1"
+set "HAVE_ENGINE=0"
+set "HAVE_GUI=0"
+if exist "%OUT%\fairy-stockfish-largeboards.exe" set "HAVE_ENGINE=1"
+if exist "%OUT%\Fairy-Stockfish-GUI.exe" set "HAVE_GUI=1"
+
+if "%HAVE_ENGINE%%HAVE_GUI%" NEQ "00" call :choose_build
+if errorlevel 1 goto :failed
+if "%BUILD_ENGINE%%BUILD_GUI%"=="00" exit /b 0
+
+if not exist "%OUT%" mkdir "%OUT%"
+if errorlevel 1 goto :failed
 if not exist "%OBJ%" mkdir "%OBJ%"
 if errorlevel 1 goto :failed
 
-rem Gather engine sources, leaving out the Python and JavaScript binding entry points.
-set "SOURCES="
-for /r "%ROOT%\src" %%F in (*.cpp) do call :append_source "%%~fF"
-if not defined SOURCES (
-    echo No engine C++ source files were found under src\.
-    goto :failed
-)
-
-pushd "%ROOT%\src"
+if "%BUILD_ENGINE%"=="1" call :build_engine
 if errorlevel 1 goto :failed
-
-echo.
-echo Building the large-board Fairy-Stockfish engine...
-cl.exe /nologo /std:c++17 /O2 /EHsc /MT /DNDEBUG /DWIN32 /D_WINDOWS /DLARGEBOARDS /DNNUE_EMBEDDING_OFF /DNO_PREFETCH /I"%ROOT%\src" /Fo"%OBJ%\\" /Fe"%OUT%\fairy-stockfish-largeboards.exe" %SOURCES%
-if errorlevel 1 (
-    popd
-    echo Engine build failed.
-    goto :failed
-)
-popd
-
-pushd "%ROOT%"
+if "%BUILD_GUI%"=="1" call :build_gui
 if errorlevel 1 goto :failed
-echo.
-echo Building the Fairy-Stockfish graphical interface...
-cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /I"%ROOT%\src" /Fe"%OUT%\Fairy-Stockfish-GUI.exe" gui\FairyStockfishGui.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib
-if errorlevel 1 (
-    popd
-    echo GUI build failed.
-    goto :failed
-)
-popd
 
 if exist "%ROOT%\src\variants.ini" copy /y "%ROOT%\src\variants.ini" "%OUT%\variants.ini" >nul
 if errorlevel 1 goto :failed
@@ -115,11 +100,89 @@ if defined NET if not exist "%OUT%\%NET%" (
 )
 
 echo.
-echo Build complete:
-echo   %OUT%\Fairy-Stockfish-GUI.exe
-echo   %OUT%\fairy-stockfish-largeboards.exe
+echo Requested build steps completed in:
+echo   %OUT%
+if exist "%OUT%\Fairy-Stockfish-GUI.exe" if exist "%OUT%\fairy-stockfish-largeboards.exe" (
+    echo The GUI and engine are both present. Launch Fairy-Stockfish-GUI.exe.
+) else (
+    echo Note: the GUI and engine are not both present yet; rebuild the missing component to play.
+)
+exit /b 0
+
+:choose_build
 echo.
-echo The GUI and engine are built side by side. Launch Fairy-Stockfish-GUI.exe.
+echo An existing build was found in:
+echo   %OUT%
+echo   Engine: %HAVE_ENGINE%   GUI: %HAVE_GUI%
+echo.
+echo What would you like to rebuild?
+echo   1. GUI only
+echo   2. Engine only
+echo   3. Both GUI and engine
+echo   4. Cancel
+set "BUILD_CHOICE="
+set /p "BUILD_CHOICE=Choose 1, 2, 3, or 4: "
+if "%BUILD_CHOICE%"=="1" goto :choose_gui
+if "%BUILD_CHOICE%"=="2" goto :choose_engine
+if "%BUILD_CHOICE%"=="3" goto :choose_both
+if "%BUILD_CHOICE%"=="4" goto :choose_cancel
+echo Invalid selection.
+exit /b 1
+
+:choose_gui
+set "BUILD_ENGINE=0"
+set "BUILD_GUI=1"
+exit /b 0
+
+:choose_engine
+set "BUILD_ENGINE=1"
+set "BUILD_GUI=0"
+exit /b 0
+
+:choose_both
+set "BUILD_ENGINE=1"
+set "BUILD_GUI=1"
+exit /b 0
+
+:choose_cancel
+echo Build cancelled.
+set "BUILD_ENGINE=0"
+set "BUILD_GUI=0"
+exit /b 0
+
+:build_engine
+rem Gather engine sources, leaving out the Python and JavaScript bindings.
+set "SOURCES="
+for /r "%ROOT%\src" %%F in (*.cpp) do call :append_source "%%~fF"
+if not defined SOURCES (
+    echo No engine C++ source files were found under src\.
+    exit /b 1
+)
+pushd "%ROOT%\src"
+if errorlevel 1 exit /b 1
+echo.
+echo Building the large-board Fairy-Stockfish engine...
+cl.exe /nologo /std:c++17 /O2 /EHsc /MT /DNDEBUG /DWIN32 /D_WINDOWS /DLARGEBOARDS /DNNUE_EMBEDDING_OFF /DNO_PREFETCH /I"%ROOT%\src" /Fo"%OBJ%\\" /Fe"%OUT%\fairy-stockfish-largeboards.exe" %SOURCES%
+set "BUILD_RC=%ERRORLEVEL%"
+popd
+if not "%BUILD_RC%"=="0" (
+    echo Engine build failed.
+    exit /b 1
+)
+exit /b 0
+
+:build_gui
+pushd "%ROOT%"
+if errorlevel 1 exit /b 1
+echo.
+echo Building the Fairy-Stockfish graphical interface...
+cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /I"%ROOT%\src" /Fe"%OUT%\Fairy-Stockfish-GUI.exe" gui\FairyStockfishGui.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib
+set "BUILD_RC=%ERRORLEVEL%"
+popd
+if not "%BUILD_RC%"=="0" (
+    echo GUI build failed.
+    exit /b 1
+)
 exit /b 0
 
 :append_source
