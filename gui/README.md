@@ -14,4 +14,6 @@ The script searches for a Visual Studio C++ x64 toolchain. If none is installed,
 
 Launch `build\windows\Fairy-Stockfish-GUI.exe`; it starts the adjacent `fairy-stockfish-largeboards.exe`. If the engine is elsewhere, the GUI offers a file picker. The GUI also offers **Load variants...** for an additional variant configuration file.
 
+To test the engine interactively, open Command Prompt or the Visual Studio Developer Command Prompt, run `cd /d path\to\build\windows`, then run `fairy-stockfish-largeboards.exe`. Type `uci` and press Enter; the engine should respond with its UCI options and `uciok`. The engine is explicitly linked as a console application so it accepts keyboard input when run directly.
+
 The GUI communicates with the engine over its standard UCI input/output pipes. Source: `FairyStockfishGui.cpp`.

@@ -162,7 +162,7 @@ pushd "%ROOT%\src"
 if errorlevel 1 exit /b 1
 echo.
 echo Building the large-board Fairy-Stockfish engine...
-cl.exe /nologo /std:c++17 /O2 /EHsc /MT /DNDEBUG /DWIN32 /D_WINDOWS /DLARGEBOARDS /DNNUE_EMBEDDING_OFF /DNO_PREFETCH /I"%ROOT%\src" /Fo"%OBJ%\\" /Fe"%OUT%\fairy-stockfish-largeboards.staged.exe" %SOURCES%
+cl.exe /nologo /std:c++17 /O2 /EHsc /MT /DNDEBUG /DWIN32 /D_WINDOWS /DLARGEBOARDS /DNNUE_EMBEDDING_OFF /DNO_PREFETCH /I"%ROOT%\src" /Fo"%OBJ%\\" /Fe"%OUT%\fairy-stockfish-largeboards.staged.exe" %SOURCES% /link /SUBSYSTEM:CONSOLE
 set "BUILD_RC=%ERRORLEVEL%"
 popd
 if not "%BUILD_RC%"=="0" (
