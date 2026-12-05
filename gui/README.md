@@ -31,17 +31,32 @@ warning, not a cancellation: a slow engine can still finish starting. Clear
 only clears the display, not the stderr history used in a warning.
 
 The GUI launches one engine with `CREATE_NO_WINDOW` and sets its working
-directory to the engine folder. It reads stdout and stderr independently;
-process setup and writes run off the window thread. Each command is written
-with a newline directly to the Windows pipe, without a userspace output buffer
-to flush. The engine controls its own output buffering: the bundled engine
-flushes UCI responses, but a third-party engine must also flush complete lines.
+directory to the engine folder. It reads stdout and stderr continuously on
+separate threads. Process setup and writes also run off the window thread. The
+child inherits its pipe ends as standard handles; the parent closes its
+copies of those ends and keeps the stdin write handle open. Each command is
+written as raw bytes with a CRLF terminator and no BOM. A completed `WriteFile`
+needs no userspace flush; calling `FlushFileBuffers` on the pipe would instead
+wait for the child to read and could block. The console logs successful write
+byte counts and escaped bytes, each read's byte count, and escaped raw lines
+(including their original terminators). A partial final line is logged at EOF.
+The engine controls its own output buffering: the bundled engine flushes UCI
+responses, but a third-party engine must also flush complete lines.
+
+If `uciok` has not arrived after two seconds, the GUI queues one diagnostic
+`uci` retry. It cancels a queued retry if the response arrives first and ignores
+the extra `uciok` if both commands were consumed. A successful pipe write only
+proves Windows accepted the bytes, not that the engine has read them; the retry
+cannot fix an engine still busy or stuck in its pre-UCI initialization.
 
 The first command is `uci`. After `uciok`, the GUI sets `VariantPath` to an
 adjacent `variants.ini` and `EvalFile` to a discovered adjacent NNUE file,
 when present, using absolute paths, then sends `isready`. The engine initializes
 its tables, threads, and default NNUE before entering its UCI loop, so a slow
-`uciok` can still reflect initialization before it reads any commands. Loading
+`uciok` can still reflect initialization before it reads any commands. In
+particular, the Windows build now enables precomputed large-board magics, as
+the normal large-board Makefile does, instead of searching for them at startup.
+Rebuild the **engine**, not just the GUI, to use this change. Loading
 these optional files is reflected in the `uciok`-to-`readyok` interval. The
 GUI requests `uci` once more *after* `readyok` when a variants file was loaded,
 to refresh the variant list, since `VariantPath` does not print updated options.
@@ -58,5 +73,8 @@ When a variants file is present, check that the subsequent `uci`/`uciok` refresh
 populates its custom variants. Also test with neither file present and with
 paths containing spaces. A test UCI executable that delays `uciok` or `readyok`
 for over ten seconds and writes to stderr can be selected through the engine
-picker to check each warning and recovery. Check that hiding/showing and clearing
-the console do not interrupt a running game.
+picker to check each warning and recovery. Test a delay longer than two seconds
+but shorter than ten too: the log should show one retry, and two `uciok` lines
+must not issue duplicate options or start extra games. With a fast engine, no
+retry should be sent. Check that hiding/showing and clearing the console do not
+interrupt a running game.
