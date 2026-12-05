@@ -78,3 +78,38 @@ but shorter than ten too: the log should show one retry, and two `uciok` lines
 must not issue duplicate options or start extra games. With a fast engine, no
 retry should be sent. Check that hiding/showing and clearing the console do not
 interrupt a running game.
+
+## Board animation and input
+
+Use **Animation Speed** in the menu to choose Off, Fast (100 ms), Normal
+(160 ms, the default), or Smooth (240 ms). Changes apply to new animations;
+Off also immediately snaps any animation in progress to the current position.
+The setting lasts for the current session. Click-to-move still works, or drag a
+piece from its square to a legal destination. An illegal or cancelled drag
+returns to its origin; promotion choices still use the move menu.
+
+Moves are animated from the last authoritative engine position to the next
+one, including captures, en passant, castling, drops, and promotions. A new
+position, undo, or new game supersedes an active animation. Last-move, legal
+move and check indicators fade in, then remain visible without an idle animation
+loop. The GUI uses a reusable GDI offscreen backbuffer and an elapsed-time
+16 ms timer only during transitions, requesting a finer Windows timer resolution
+only while active. This targets smooth 60 Hz updates; actual frame rate and
+presentation depend on Windows scheduling, display composition and hardware.
+The existing pipe readers and writer remain separate from the UI thread, and
+console updates are batched to reduce interference from verbose engine output.
+
+The platform-independent transition tests can be run without a Windows engine:
+
+```sh
+c++ -std=c++17 -O0 tests/gui_animation.cpp -o /tmp/gui_animation_test
+/tmp/gui_animation_test
+```
+
+On Windows, also test both board orientations and a large board, promotion,
+castling, en passant, pocket drops, illegal drags, switching speed to Off during
+a move, undo/new game during a transition, and rapid engine moves. Check that
+the animation snaps to the newest engine position and that the GUI remains
+responsive with the console open during analysis. These visual and frame-rate
+checks require Windows and a real display; cross-compilation alone cannot verify
+them.

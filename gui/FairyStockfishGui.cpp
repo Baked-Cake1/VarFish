@@ -8,7 +8,7 @@
 // Build with build-windows.cmd (MSVC) or manually, e.g.:
 //   cl /std:c++17 /O2 /EHsc /utf-8 /DUNICODE /D_UNICODE \
 //      gui\FairyStockfishGui.cpp /Fe:Fairy-Stockfish-GUI.exe \
-//      /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib
+//      /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib msimg32.lib winmm.lib
 //
 // This file is part of Fairy-Stockfish and licensed under the GNU GPL v3.
 
@@ -21,6 +21,7 @@
 #include <windows.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <mmsystem.h>
 
 #include <algorithm>
 #include <atomic>
@@ -36,13 +37,18 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
+
+#include "BoardAnimation.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "msimg32.lib")
+#pragma comment(lib, "winmm.lib")
 
 namespace {
 
@@ -67,8 +73,12 @@ enum {
     IDC_CONSOLE,
     IDC_HAND_BASE = 2000,
     IDT_ENGINE_STARTUP = 3001,
-    IDT_ENGINE_PROBE
+    IDT_ENGINE_PROBE,
+    IDT_ANIMATION,
+    IDT_CONSOLE_FLUSH
 };
+
+enum { IDM_ANIM_OFF = 4001, IDM_ANIM_FAST, IDM_ANIM_NORMAL, IDM_ANIM_SMOOTH };
 
 const UINT WM_APP_ENGINE_LINE = WM_APP + 1;
 const UINT WM_APP_ENGINE_EXIT = WM_APP + 2;
@@ -77,14 +87,6 @@ const UINT WM_APP_ENGINE_LAUNCHED = WM_APP + 4;
 const UINT WM_APP_ENGINE_FAILED = WM_APP + 5;
 using Clock = std::chrono::steady_clock;
 struct EngineLine { std::string text; std::string raw; bool error; Clock::time_point time; };
-
-struct Cell {
-    bool empty = true;
-    bool wall = false;
-    bool white = false;
-    bool promoted = false;
-    wchar_t ch = 0;
-};
 
 HINSTANCE g_inst = nullptr;
 HWND g_hwnd = nullptr;
@@ -153,6 +155,26 @@ std::wstring g_lastFrom;
 std::wstring g_lastTo;
 bool g_flipped = false;
 
+BoardAnimation g_animation;
+int g_animationMs = 160;
+double g_highlightElapsed = 1.0;
+bool g_highlightActive = false;
+bool g_animationTimerRunning = false, g_timerResolutionActive = false;
+Clock::time_point g_lastFrame;
+std::vector<std::vector<Cell>> g_beforeMove;
+std::string g_pendingAnimationMove;
+bool g_pendingDragged = false, g_applyDragged = false;
+bool g_dragArmed = false, g_dragging = false, g_dragWaiting = false;
+int g_dragSource = -1, g_dragX = 0, g_dragY = 0, g_pressX = 0, g_pressY = 0;
+Cell g_dragCell;
+HDC g_backDC = nullptr;
+HBITMAP g_backBitmap = nullptr;
+HGDIOBJ g_backOldBitmap = nullptr;
+int g_backWidth = 0, g_backHeight = 0;
+std::wstring g_consolePending;
+Clock::time_point g_consoleBatchStart;
+
+
 RECT g_boardRect = {0, 0, 0, 0};
 RECT g_evalBarRect = {0, 0, 0, 0};
 RECT g_handRect = {0, 0, 0, 0};
@@ -169,6 +191,8 @@ HFONT g_pieceFont = nullptr;
 HFONT g_letterFont = nullptr;
 HFONT g_coordFont = nullptr;
 int g_pieceFontSize = 0;
+struct SpriteSurface { HDC dc; HBITMAP bitmap; HGDIOBJ previous; };
+std::map<std::tuple<int, wchar_t, bool, bool>, SpriteSurface> g_spriteCache;
 
 HBRUSH g_backgroundBrush = nullptr;
 HBRUSH g_headerBrush = nullptr;
@@ -332,14 +356,9 @@ void postLog(const std::wstring& text) {
         delete message;
 }
 
-void appendConsole(const std::wstring& text) {
-    SYSTEMTIME now;
-    GetLocalTime(&now);
-    wchar_t stamp[32];
-    swprintf(stamp, 32, L"[%02u:%02u:%02u.%03u] ", now.wHour, now.wMinute,
-             now.wSecond, now.wMilliseconds);
-    std::wstring entry = std::wstring(stamp) + text + L"\r\n";
-    // Keep the native edit control bounded during long analysis sessions.
+void flushConsole() {
+    KillTimer(g_hwnd, IDT_CONSOLE_FLUSH);
+    if (g_consolePending.empty()) return;
     int length = GetWindowTextLengthW(g_console);
     if (length > 1000000) {
         SendMessageW(g_console, EM_SETSEL, 0, 250000);
@@ -347,8 +366,25 @@ void appendConsole(const std::wstring& text) {
     }
     length = GetWindowTextLengthW(g_console);
     SendMessageW(g_console, EM_SETSEL, length, length);
-    SendMessageW(g_console, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(entry.c_str()));
+    SendMessageW(g_console, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(g_consolePending.c_str()));
     SendMessageW(g_console, EM_SCROLLCARET, 0, 0);
+    g_consolePending.clear();
+}
+
+void appendConsole(const std::wstring& text) {
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    wchar_t stamp[32];
+    swprintf(stamp, 32, L"[%02u:%02u:%02u.%03u] ", now.wHour, now.wMinute,
+             now.wSecond, now.wMilliseconds);
+    // Batch noisy engine output rather than repeatedly updating the edit control.
+    bool first = g_consolePending.empty();
+    g_consolePending += std::wstring(stamp) + text + L"\r\n";
+    if (g_consolePending.size() > 1000000) g_consolePending.erase(0, 250000);
+    if (first) {
+        g_consoleBatchStart = Clock::now();
+        SetTimer(g_hwnd, IDT_CONSOLE_FLUSH, 40, nullptr);
+    }
 }
 
 // Escape the actual bytes, including line endings and non-ASCII bytes, without
@@ -590,6 +626,81 @@ void shutdownEngine() {
 // ---------------------------------------------------------------------------
 // Position / FEN handling
 // ---------------------------------------------------------------------------
+void invalidateBoard() {
+    RECT area = g_boardRect;
+    InflateRect(&area, g_square + 12, g_square + 12);
+    InvalidateRect(g_hwnd, &area, FALSE);
+}
+
+void stopAnimationTimer() {
+    KillTimer(g_hwnd, IDT_ANIMATION);
+    g_animationTimerRunning = false;
+    if (g_timerResolutionActive) {
+        timeEndPeriod(1);
+        g_timerResolutionActive = false;
+    }
+}
+
+void startAnimationTimer() {
+    if (!g_animationMs || g_animationTimerRunning) return;
+    g_lastFrame = Clock::now();
+    g_timerResolutionActive = timeBeginPeriod(1) == TIMERR_NOERROR;
+    g_animationTimerRunning = SetTimer(g_hwnd, IDT_ANIMATION, 16, nullptr) != 0;
+    if (!g_animationTimerRunning) {
+        stopAnimationTimer();
+        g_animation.active = false;
+        g_highlightActive = false;
+        invalidateBoard();
+    }
+}
+
+void startHighlights() {
+    if (!g_animationMs) return;
+    g_highlightElapsed = 0;
+    g_highlightActive = true;
+    startAnimationTimer();
+}
+
+void cancelAnimation() {
+    g_animation.active = false;
+    g_highlightActive = false;
+    stopAnimationTimer();
+}
+
+void startMoveAnimation(const std::vector<std::vector<Cell>>& before,
+                        const std::string& move, bool dragged) {
+    cancelAnimation(); // A newer authoritative position always wins.
+    g_animation = makeMoveAnimation(before, g_board, move, dragged, g_animationMs);
+    if (g_animation.active) startHighlights();
+}
+
+void tickAnimation() {
+    auto now = Clock::now();
+    double dt = std::chrono::duration<double>(now - g_lastFrame).count();
+    g_lastFrame = now;
+    if (g_animation.active) {
+        g_animation.elapsed += dt;
+        if (g_animation.elapsed >= g_animation.duration) g_animation.active = false;
+    }
+    if (g_highlightActive) {
+        g_highlightElapsed += dt;
+        if (g_highlightElapsed >= 0.18) g_highlightActive = false;
+    }
+    invalidateBoard();
+    if (!g_animation.active && !g_highlightActive) stopAnimationTimer();
+}
+
+// WM_TIMER/WM_PAINT are low priority in Win32. If verbose engine traffic keeps
+// the queue busy, advance and present due animation frames between messages.
+void serviceAnimationDuringEngineTraffic() {
+    if (!g_consolePending.empty() && Clock::now() - g_consoleBatchStart >= std::chrono::milliseconds(40))
+        flushConsole();
+    if (g_animationTimerRunning && Clock::now() - g_lastFrame >= std::chrono::milliseconds(16)) {
+        tickAnimation();
+        UpdateWindow(g_hwnd);
+    }
+}
+
 void parseFen(const std::string& fen) {
     std::istringstream iss(fen);
     std::string boardToken, side;
@@ -669,6 +780,15 @@ void parseFen(const std::string& fen) {
     for (auto& row : parsed)
         row.resize(g_files);
     g_board.swap(parsed);
+    g_dragArmed = g_dragging = g_dragWaiting = false;
+    if (GetCapture() == g_hwnd) ReleaseCapture();
+    if (!g_pendingAnimationMove.empty()) {
+        startMoveAnimation(g_beforeMove, g_pendingAnimationMove, g_pendingDragged);
+        g_pendingAnimationMove.clear();
+        g_beforeMove.clear();
+    } else {
+        cancelAnimation();
+    }
 }
 
 void parseCheckers(const std::string& line) {
@@ -677,6 +797,7 @@ void parseCheckers(const std::string& line) {
     std::string sq;
     while (iss >> sq)
         g_checkers.push_back(widen(sq));
+    if (!g_checkers.empty()) startHighlights();
 }
 
 void parseVariantOption(const std::string& line) {
@@ -833,6 +954,10 @@ void refreshPosition() {
 }
 
 void doNewGame() {
+    cancelAnimation();
+    g_pendingAnimationMove.clear(); g_beforeMove.clear();
+    g_dragWaiting = g_dragging = g_dragArmed = false;
+    if (GetCapture() == g_hwnd) ReleaseCapture();
     g_pendingNewGame = false;
     g_pendingUndo = false;
     g_ignoreBestmove = false;
@@ -866,6 +991,10 @@ void requestNewGame() {
 }
 
 void doUndo() {
+    cancelAnimation();
+    g_pendingAnimationMove.clear(); g_beforeMove.clear();
+    g_dragWaiting = g_dragging = g_dragArmed = false;
+    if (GetCapture() == g_hwnd) ReleaseCapture();
     if (g_moves.empty())
         return;
     size_t pops = 1;
@@ -917,17 +1046,21 @@ void maybeStartEngine() {
 }
 
 void applyMove(const std::string& move) {
+    cancelAnimation();
+    g_beforeMove = g_board;
+    g_pendingAnimationMove = move;
+    g_pendingDragged = g_applyDragged;
     g_moves.push_back(move);
     g_gameOver = false;
     refreshPosition();
 }
 
-void chooseAndApplyMove(const std::vector<std::string>& candidates, int x, int y) {
+bool chooseAndApplyMove(const std::vector<std::string>& candidates, int x, int y) {
     if (candidates.empty())
-        return;
+        return false;
     if (candidates.size() == 1) {
         applyMove(candidates[0]);
-        return;
+        return true;
     }
 
     HMENU menu = CreatePopupMenu();
@@ -939,8 +1072,11 @@ void chooseAndApplyMove(const std::vector<std::string>& candidates, int x, int y
     int choice = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD, pt.x, pt.y, 0,
                                 g_hwnd, nullptr);
     DestroyMenu(menu);
-    if (choice > 0 && choice <= static_cast<int>(candidates.size()))
+    if (choice > 0 && choice <= static_cast<int>(candidates.size())) {
         applyMove(candidates[choice - 1]);
+        return true;
+    }
+    return false;
 }
 
 std::string dropPrefix(wchar_t piece) {
@@ -963,33 +1099,26 @@ bool isCheckerSquare(const std::string& square) {
     return std::find(g_checkers.begin(), g_checkers.end(), widen(square)) != g_checkers.end();
 }
 
-bool isLegalDestination(const std::string& square) {
-    if (!g_dropPiece.empty()) {
-        std::string prefix = dropPrefix(g_dropPiece[0]) + "@";
-        for (const auto& move : g_legalMoves) {
-            if (move.rfind(prefix, 0) != 0)
-                continue;
-            size_t pos = move.find('@') + 1;
-            std::string target;
-            if (parseSquareToken(move, pos, target) && target == square)
-                return true;
-        }
-        return false;
-    }
-
-    if (g_selected < 0)
-        return false;
-    std::string from = squareName(g_selected % g_files, g_selected / g_files);
+// Build the overlay in one pass rather than scanning every legal move once per
+// board square on every animation frame (especially costly for pocket drops).
+std::vector<unsigned char> legalDestinations() {
+    std::vector<unsigned char> targets(static_cast<size_t>(g_files * g_ranks), 0);
+    if (g_dropPiece.empty() && g_selected < 0) return targets;
+    std::string prefix = g_dropPiece.empty() ? "" : dropPrefix(g_dropPiece[0]) + "@";
     for (const auto& move : g_legalMoves) {
-        if (move.find('@') != std::string::npos)
-            continue;
-        size_t pos = 0;
-        std::string f, t;
-        if (parseSquareToken(move, pos, f) && f == from &&
-            parseSquareToken(move, pos, t) && t == square)
-            return true;
+        size_t pos = 0; int fromFile, fromRank, file, rank;
+        if (!prefix.empty()) {
+            if (move.rfind(prefix, 0) != 0) continue;
+            pos = prefix.size();
+        } else {
+            if (move.find('@') != std::string::npos ||
+                !animationSquare(move, pos, g_files, g_ranks, fromFile, fromRank) ||
+                fromRank * g_files + fromFile != g_selected) continue;
+        }
+        if (animationSquare(move, pos, g_files, g_ranks, file, rank))
+            targets[rank * g_files + file] = 1;
     }
-    return false;
+    return targets;
 }
 
 bool squareFromPoint(int x, int y, int& file, int& rank) {
@@ -1039,6 +1168,7 @@ void handleBoardClick(int x, int y) {
     if (g_selected < 0) {
         if (hasAnyMoveFrom(square)) {
             g_selected = rank * g_files + file;
+            startHighlights();
             InvalidateRect(g_hwnd, nullptr, FALSE);
         }
         return;
@@ -1068,6 +1198,89 @@ void handleBoardClick(int x, int y) {
     else if (hasAnyMoveFrom(square))
         g_selected = rank * g_files + file;
     InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+void beginDrag(int x, int y) {
+    if (!g_engineReady || g_gameOver || g_awaitingPerft || g_engineThinking ||
+        !humanControlsSide() || !g_dropPiece.empty()) {
+        handleBoardClick(x, y);
+        return;
+    }
+    int file, rank;
+    if (!squareFromPoint(x, y, file, rank) || !hasAnyMoveFrom(squareName(file, rank)) ||
+        rank >= static_cast<int>(g_board.size()) || file >= static_cast<int>(g_board[rank].size())) {
+        handleBoardClick(x, y);
+        return;
+    }
+    g_dragSource = rank * g_files + file;
+    g_dragCell = g_board[rank][file];
+    g_pressX = g_dragX = x; g_pressY = g_dragY = y;
+    g_dragArmed = true; g_dragging = false;
+    SetCapture(g_hwnd);
+}
+
+void moveDrag(int x, int y) {
+    if (!g_dragArmed) return;
+    if (!g_dragging && (std::abs(x - g_pressX) >= GetSystemMetrics(SM_CXDRAG) / 2 ||
+                        std::abs(y - g_pressY) >= GetSystemMetrics(SM_CYDRAG) / 2)) {
+        cancelAnimation();
+        g_dragging = true;
+        g_selected = g_dragSource;
+        startHighlights();
+    }
+    if (g_dragging) {
+        // Invalidate both old and new sprite positions, even outside the board.
+        RECT oldRect = {g_dragX - g_square, g_dragY - g_square, g_dragX + g_square, g_dragY + g_square};
+        InvalidateRect(g_hwnd, &oldRect, FALSE);
+        g_dragX = x; g_dragY = y;
+        RECT newRect = {x - g_square, y - g_square, x + g_square, y + g_square};
+        InvalidateRect(g_hwnd, &newRect, FALSE);
+    }
+}
+
+void returnDraggedPiece() {
+    g_dragWaiting = false;
+    if (g_animationMs && g_dragSource >= 0) {
+        cancelAnimation();
+        g_animation = BoardAnimation();
+        g_animation.active = true;
+        g_animation.returning = true;
+        g_animation.piece = g_dragCell;
+        g_animation.fromFile = g_animation.toFile = g_dragSource % g_files;
+        g_animation.fromRank = g_animation.toRank = g_dragSource / g_files;
+        g_animation.startX = g_dragX; g_animation.startY = g_dragY;
+        g_animation.duration = g_animationMs / 1000.0;
+        startAnimationTimer();
+    }
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+}
+
+void endDrag(int x, int y) {
+    if (!g_dragArmed) return;
+    bool wasDragging = g_dragging;
+    g_dragArmed = g_dragging = false;
+    if (GetCapture() == g_hwnd) ReleaseCapture();
+    if (!wasDragging) { handleBoardClick(x, y); return; }
+    g_dragX = x; g_dragY = y;
+    int file, rank;
+    std::vector<std::string> candidates;
+    if (squareFromPoint(x, y, file, rank)) {
+        std::string from = squareName(g_dragSource % g_files, g_dragSource / g_files);
+        std::string to = squareName(file, rank);
+        for (const auto& move : g_legalMoves) {
+            if (move.find('@') != std::string::npos) continue;
+            size_t pos = 0; std::string f, t;
+            if (parseSquareToken(move, pos, f) && parseSquareToken(move, pos, t) &&
+                f == from && t == to) candidates.push_back(move);
+        }
+    }
+    // Keep the lifted piece visible until the engine supplies the new FEN.
+    g_dragWaiting = true;
+    g_applyDragged = true;
+    bool applied = chooseAndApplyMove(candidates, x, y);
+    g_applyDragged = false;
+    if (!applied) returnDraggedPiece();
+    else invalidateBoard();
 }
 
 // ---------------------------------------------------------------------------
@@ -1248,7 +1461,9 @@ void handleEngineLine(const std::string& line) {
                     g_evalValid = true;
                     score = "mate " + std::to_string(g_evalMateWhite);
                 }
-                InvalidateRect(g_hwnd, nullptr, FALSE);
+                RECT evalArea = g_evalBarRect;
+                InflateRect(&evalArea, 30, 30);
+                InvalidateRect(g_hwnd, &evalArea, FALSE);
             } else if (token == "pv") {
                 iss >> pv;
                 break;
@@ -1283,10 +1498,22 @@ void handleEngineLine(const std::string& line) {
 // ---------------------------------------------------------------------------
 // Painting
 // ---------------------------------------------------------------------------
+void clearSpriteCache() {
+    GdiFlush();
+    for (auto& entry : g_spriteCache) {
+        SpriteSurface& sprite = entry.second;
+        SelectObject(sprite.dc, sprite.previous);
+        DeleteObject(sprite.bitmap);
+        DeleteDC(sprite.dc);
+    }
+    g_spriteCache.clear();
+}
+
 void ensureFonts(int square) {
     int wanted = std::max(12, square * 7 / 10);
     if (g_pieceFont && g_pieceFontSize == wanted)
         return;
+    clearSpriteCache();
     if (g_pieceFont)
         DeleteObject(g_pieceFont);
     if (g_letterFont)
@@ -1383,12 +1610,91 @@ void drawCell(HDC dc, const Cell& cell, const RECT& rect, int square) {
     }
 }
 
+COLORREF blendColor(COLORREF a, COLORREF b, double t) {
+    t = std::max(0.0, std::min(1.0, t));
+    auto channel = [t](int x, int y) { return static_cast<int>(x + (y - x) * t); };
+    return RGB(channel(GetRValue(a), GetRValue(b)), channel(GetGValue(a), GetGValue(b)),
+               channel(GetBValue(a), GetBValue(b)));
+}
+
+POINT squareCenter(int file, int rank) {
+    int col = g_flipped ? g_files - 1 - file : file;
+    int row = g_flipped ? rank : g_ranks - 1 - rank;
+    return {g_boardRect.left + col * g_square + g_square / 2,
+            g_boardRect.top + row * g_square + g_square / 2};
+}
+
+// Cache premultiplied sprites reconstructed from black/white renders. This
+// preserves antialiased edges without a coloured key halo and avoids rebuilding
+// glyphs and GDI objects on every animation frame.
+SpriteSurface* spriteFor(HDC dc, const Cell& cell) {
+    auto key = std::make_tuple(g_square, cell.ch, cell.white, cell.promoted);
+    auto found = g_spriteCache.find(key);
+    if (found != g_spriteCache.end()) return &found->second;
+    const int size = std::max(1, g_square);
+    BITMAPINFO info = {};
+    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    info.bmiHeader.biWidth = size;
+    info.bmiHeader.biHeight = -size;
+    info.bmiHeader.biPlanes = 1;
+    info.bmiHeader.biBitCount = 32;
+    info.bmiHeader.biCompression = BI_RGB;
+    void* blackPixels = nullptr; void* whitePixels = nullptr;
+    HBITMAP black = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &blackPixels, nullptr, 0);
+    HBITMAP white = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &whitePixels, nullptr, 0);
+    HDC blackDC = CreateCompatibleDC(dc), whiteDC = CreateCompatibleDC(dc);
+    if (!black || !white || !blackDC || !whiteDC || !blackPixels || !whitePixels) {
+        if (black) DeleteObject(black);
+        if (white) DeleteObject(white);
+        if (blackDC) DeleteDC(blackDC);
+        if (whiteDC) DeleteDC(whiteDC);
+        return nullptr;
+    }
+    HGDIOBJ blackOld = SelectObject(blackDC, black);
+    HGDIOBJ whiteOld = SelectObject(whiteDC, white);
+    RECT rect = {0, 0, size, size};
+    FillRect(blackDC, &rect, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
+    FillRect(whiteDC, &rect, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+    drawCell(blackDC, cell, rect, size);
+    drawCell(whiteDC, cell, rect, size);
+    GdiFlush();
+    auto* bp = static_cast<unsigned int*>(blackPixels);
+    auto* wp = static_cast<unsigned int*>(whitePixels);
+    for (int i = 0; i < size * size; ++i) {
+        unsigned b = bp[i], w = wp[i], alpha = 0;
+        for (int shift : {0, 8, 16}) {
+            int dark = (b >> shift) & 255, light = (w >> shift) & 255;
+            alpha = std::max(alpha, static_cast<unsigned>(255 - std::max(0, std::min(255, light - dark))));
+        }
+        unsigned red = std::min((b >> 16) & 255, alpha);
+        unsigned green = std::min((b >> 8) & 255, alpha);
+        unsigned blue = std::min(b & 255, alpha);
+        bp[i] = (alpha << 24) | (red << 16) | (green << 8) | blue;
+    }
+    SelectObject(whiteDC, whiteOld);
+    DeleteDC(whiteDC);
+    DeleteObject(white);
+    return &g_spriteCache.emplace(key, SpriteSurface{blackDC, black, blackOld}).first->second;
+}
+
+void drawSprite(HDC dc, const Cell& cell, double x, double y, double scale, double opacity) {
+    if (cell.empty || opacity <= 0.0) return;
+    SpriteSurface* sprite = spriteFor(dc, cell);
+    if (!sprite) return;
+    int dest = std::max(1, static_cast<int>(g_square * scale + 0.5));
+    BYTE alpha = static_cast<BYTE>(std::max(0.0, std::min(1.0, opacity)) * 255.0);
+    BLENDFUNCTION blend = {AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
+    AlphaBlend(dc, static_cast<int>(x - dest / 2.0), static_cast<int>(y - dest / 2.0),
+               dest, dest, sprite->dc, 0, 0, g_square, g_square, blend);
+}
+
 void drawBoard(HDC dc) {
     if (g_board.empty() || g_files <= 0 || g_ranks <= 0)
         return;
 
     ensureFonts(g_square);
     int square = g_square;
+    const auto legalTargets = legalDestinations();
 
     RECT border = g_boardRect;
     InflateRect(&border, 3, 3);
@@ -1412,8 +1718,10 @@ void drawBoard(HDC dc) {
             COLORREF color = dark ? RGB(56, 76, 83) : RGB(188, 204, 195);
             std::string name = squareName(file, rank);
 
-            if (widen(name) == g_lastFrom || widen(name) == g_lastTo)
-                color = dark ? RGB(104, 129, 82) : RGB(201, 216, 133);
+            if (widen(name) == g_lastFrom || widen(name) == g_lastTo) {
+                double amount = g_highlightActive ? easeOut(g_highlightElapsed / 0.18) : 1.0;
+                color = blendColor(color, dark ? RGB(104, 129, 82) : RGB(201, 216, 133), amount);
+            }
             if (g_selected == rank * g_files + file)
                 color = RGB(91, 177, 166);
 
@@ -1421,8 +1729,11 @@ void drawBoard(HDC dc) {
             FillRect(dc, &cellRect, brush);
             DeleteObject(brush);
 
-            if (isCheckerSquare(name)) {
-                HPEN pen = CreatePen(PS_SOLID, 3, RGB(220, 40, 40));
+            bool checkedKing = !g_checkers.empty() && !g_board[rank][file].empty &&
+                g_board[rank][file].white == g_whiteToMove && std::towupper(g_board[rank][file].ch) == L'K';
+            if (isCheckerSquare(name) || checkedKing) {
+                double amount = g_highlightActive ? easeOut(g_highlightElapsed / 0.18) : 1.0;
+                HPEN pen = CreatePen(PS_SOLID, 3, blendColor(color, RGB(220, 40, 40), amount));
                 HGDIOBJ oldPen = SelectObject(dc, pen);
                 HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
                 Rectangle(dc, cellRect.left + 1, cellRect.top + 1, cellRect.right - 1, cellRect.bottom - 1);
@@ -1431,8 +1742,9 @@ void drawBoard(HDC dc) {
                 DeleteObject(pen);
             }
 
-            if (isLegalDestination(name)) {
-                int radius = std::max(4, square / 8);
+            if (legalTargets[rank * g_files + file]) {
+                double amount = g_highlightActive ? easeOut(g_highlightElapsed / 0.18) : 1.0;
+                int radius = std::max(1, static_cast<int>(std::max(4, square / 8) * amount));
                 int cx = (cellRect.left + cellRect.right) / 2;
                 int cy = (cellRect.top + cellRect.bottom) / 2;
                 HBRUSH dot = CreateSolidBrush(RGB(51, 155, 128));
@@ -1444,8 +1756,27 @@ void drawBoard(HDC dc) {
                 DeleteObject(dot);
             }
 
-            if (rank < static_cast<int>(g_board.size()) && file < static_cast<int>(g_board[rank].size()))
-                drawCell(dc, g_board[rank][file], cellRect, square);
+            bool hidden = (g_dragging || g_dragWaiting) && rank * g_files + file == g_dragSource;
+            if (g_animation.active) {
+                if (g_animation.returning)
+                    hidden = hidden || (file == g_animation.fromFile && rank == g_animation.fromRank);
+                else {
+                    if (!g_animation.dragged || g_animation.promotion || g_animation.drop)
+                        hidden = hidden || (file == g_animation.toFile && rank == g_animation.toRank);
+                    if (g_animation.rookMoves)
+                        hidden = hidden || (file == g_animation.rookToFile && rank == g_animation.rookToRank);
+                }
+            }
+            if (!hidden && rank < static_cast<int>(g_board.size()) && file < static_cast<int>(g_board[rank].size())) {
+                const Cell& cell = g_board[rank][file];
+                if (cell.wall) drawCell(dc, cell, cellRect, square);
+                else if (!cell.empty) {
+                    if (spriteFor(dc, cell))
+                        drawSprite(dc, cell, (cellRect.left + cellRect.right) / 2.0,
+                                   (cellRect.top + cellRect.bottom) / 2.0, 1.0, 1.0);
+                    else drawCell(dc, cell, cellRect, square);
+                }
+            }
 
             // Coordinates: rank numbers on the left edge, file letters on the bottom edge.
             COLORREF coordColor = dark ? RGB(240, 217, 181) : RGB(120, 80, 50);
@@ -1469,6 +1800,38 @@ void drawBoard(HDC dc) {
             SelectObject(dc, oldFont);
         }
     }
+    if (g_animation.active) {
+        double t = easeOut(g_animation.elapsed / g_animation.duration);
+        for (const auto& capture : g_animation.captures) {
+            POINT p = squareCenter(capture.file, capture.rank);
+            drawSprite(dc, capture.cell, p.x, p.y, 1.0 - 0.25 * t, 1.0 - t);
+        }
+        if (g_animation.rookMoves) {
+            POINT from = squareCenter(g_animation.rookFromFile, g_animation.rookFromRank);
+            POINT to = squareCenter(g_animation.rookToFile, g_animation.rookToRank);
+            drawSprite(dc, g_animation.rook, from.x + (to.x - from.x) * t,
+                       from.y + (to.y - from.y) * t, 1.0, 1.0);
+        }
+        POINT target = squareCenter(g_animation.toFile, g_animation.toRank);
+        if (g_animation.returning) {
+            drawSprite(dc, g_animation.piece,
+                       g_animation.startX + (target.x - g_animation.startX) * t,
+                       g_animation.startY + (target.y - g_animation.startY) * t,
+                       1.08 - 0.08 * t, 1.0);
+        } else if (g_animation.drop) {
+            drawSprite(dc, g_animation.result, target.x, target.y, 0.6 + 0.4 * t, t);
+        } else if (!g_animation.dragged || g_animation.promotion) {
+            POINT from = squareCenter(g_animation.fromFile, g_animation.fromRank);
+            double x = g_animation.dragged ? target.x : from.x + (target.x - from.x) * t;
+            double y = g_animation.dragged ? target.y : from.y + (target.y - from.y) * t;
+            double reveal = g_animation.promotion ? easeOut(std::max(0.0, (t - 0.55) / 0.45)) : 0.0;
+            drawSprite(dc, g_animation.piece, x, y, 1.0, 1.0 - reveal);
+            if (g_animation.promotion)
+                drawSprite(dc, g_animation.result, x, y, 0.7 + 0.3 * reveal, reveal);
+        }
+    }
+    if (g_dragging || g_dragWaiting)
+        drawSprite(dc, g_dragCell, g_dragX, g_dragY, 1.08, 1.0);
 }
 
 void drawRoundedSurface(HDC dc, const RECT& rect, COLORREF fill, COLORREF outline, int radius = 8) {
@@ -1701,10 +2064,27 @@ void onPaint() {
     RECT client;
     GetClientRect(g_hwnd, &client);
 
-    HDC memory = CreateCompatibleDC(hdc);
-    HBITMAP bitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
-    HGDIOBJ oldBitmap = SelectObject(memory, bitmap);
-
+    if (client.right <= 0 || client.bottom <= 0) { EndPaint(g_hwnd, &ps); return; }
+    if (!g_backDC || g_backWidth != client.right || g_backHeight != client.bottom) {
+        if (g_backDC) {
+            SelectObject(g_backDC, g_backOldBitmap);
+            DeleteObject(g_backBitmap);
+            DeleteDC(g_backDC);
+        }
+        g_backDC = CreateCompatibleDC(hdc);
+        g_backBitmap = CreateCompatibleBitmap(hdc, client.right, client.bottom);
+        if (!g_backDC || !g_backBitmap) {
+            if (g_backBitmap) DeleteObject(g_backBitmap);
+            if (g_backDC) DeleteDC(g_backDC);
+            g_backDC = nullptr; g_backBitmap = nullptr;
+            EndPaint(g_hwnd, &ps); return;
+        }
+        g_backOldBitmap = SelectObject(g_backDC, g_backBitmap);
+        g_backWidth = client.right; g_backHeight = client.bottom;
+    }
+    HDC memory = g_backDC;
+    int saved = SaveDC(memory);
+    IntersectClipRect(memory, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right, ps.rcPaint.bottom);
     FillRect(memory, &client, g_backgroundBrush);
 
     RECT header = {0, 0, client.right, 112};
@@ -1745,10 +2125,10 @@ void onPaint() {
     drawBoard(memory);
     drawEvaluationBar(memory);
 
-    BitBlt(hdc, 0, 0, client.right, client.bottom, memory, 0, 0, SRCCOPY);
-    SelectObject(memory, oldBitmap);
-    DeleteObject(bitmap);
-    DeleteDC(memory);
+    RestoreDC(memory, saved);
+    BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top,
+           ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+           memory, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
     EndPaint(g_hwnd, &ps);
 }
 
@@ -1923,12 +2303,20 @@ void onCommand(WPARAM wParam, LPARAM lParam) {
     int id = LOWORD(wParam);
     int notification = HIWORD(wParam);
 
-    if (id == IDC_CONSOLE_TOGGLE && notification == BN_CLICKED) {
+    if (id >= IDM_ANIM_OFF && id <= IDM_ANIM_SMOOTH) {
+        const int speeds[] = {0, 100, 160, 240};
+        g_animationMs = speeds[id - IDM_ANIM_OFF];
+        CheckMenuRadioItem(GetSubMenu(GetMenu(g_hwnd), 0), IDM_ANIM_OFF, IDM_ANIM_SMOOTH, id, MF_BYCOMMAND);
+        if (!g_animationMs) cancelAnimation();
+        invalidateBoard();
+    } else if (id == IDC_CONSOLE_TOGGLE && notification == BN_CLICKED) {
         g_consoleVisible = !g_consoleVisible;
         ShowWindow(g_console, g_consoleVisible ? SW_SHOW : SW_HIDE);
         ShowWindow(GetDlgItem(g_hwnd, IDC_CONSOLE_CLEAR), g_consoleVisible ? SW_SHOW : SW_HIDE);
         layout();
     } else if (id == IDC_CONSOLE_CLEAR && notification == BN_CLICKED) {
+        g_consolePending.clear();
+        KillTimer(g_hwnd, IDT_CONSOLE_FLUSH);
         SetWindowTextW(g_console, L"");
     } else if (id == IDC_NEW && notification == BN_CLICKED) {
         requestNewGame();
@@ -2028,7 +2416,9 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             drawOwnerItem(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
         case WM_TIMER:
-            if (wParam == IDT_ENGINE_PROBE) {
+            if (wParam == IDT_ANIMATION) tickAnimation();
+            else if (wParam == IDT_CONSOLE_FLUSH) flushConsole();
+            else if (wParam == IDT_ENGINE_PROBE) {
                 KillTimer(hwnd, IDT_ENGINE_PROBE);
                 if (g_startupPhase == 1 && !g_uciReceived.load()) {
                     appendConsole(L"[diagnostic] no uciok after 2 seconds; queueing one uci retry");
@@ -2062,8 +2452,20 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return reinterpret_cast<LRESULT>(g_surfaceBrush);
         }
         case WM_LBUTTONDOWN:
-            handleBoardClick(static_cast<short>(LOWORD(lParam)),
-                             static_cast<short>(HIWORD(lParam)));
+            beginDrag(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_MOUSEMOVE:
+            moveDrag(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_LBUTTONUP:
+            endDrag(static_cast<short>(LOWORD(lParam)), static_cast<short>(HIWORD(lParam)));
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (g_dragArmed) {
+                bool wasDragging = g_dragging;
+                g_dragArmed = g_dragging = false;
+                if (wasDragging) returnDraggedPiece();
+            }
             return 0;
         case WM_PAINT:
             onPaint();
@@ -2073,6 +2475,7 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_APP_ENGINE_LOG: {
             auto* text = reinterpret_cast<std::wstring*>(lParam);
             appendConsole(*text); delete text;
+            serviceAnimationDuringEngineTraffic();
             return 0;
         }
         case WM_APP_ENGINE_LAUNCHED:
@@ -2117,9 +2520,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     handleEngineLine(line->text);
             }
             delete line;
+            serviceAnimationDuringEngineTraffic();
             return 0;
         }
         case WM_APP_ENGINE_EXIT:
+            cancelAnimation();
+            g_pendingAnimationMove.clear(); g_beforeMove.clear();
+            g_dragWaiting = g_dragging = g_dragArmed = false;
+            if (GetCapture() == hwnd) ReleaseCapture();
+            InvalidateRect(hwnd, nullptr, FALSE);
             KillTimer(hwnd, IDT_ENGINE_STARTUP);
             KillTimer(hwnd, IDT_ENGINE_PROBE);
             g_startupPhase = 0;
@@ -2134,6 +2543,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             DestroyWindow(hwnd);
             return 0;
         case WM_DESTROY:
+            stopAnimationTimer();
+            clearSpriteCache();
+            KillTimer(hwnd, IDT_CONSOLE_FLUSH);
+            if (g_backDC) {
+                SelectObject(g_backDC, g_backOldBitmap);
+                DeleteObject(g_backBitmap);
+                DeleteDC(g_backDC);
+                g_backDC = nullptr;
+            }
             if (g_pieceFont)
                 DeleteObject(g_pieceFont);
             if (g_letterFont)
@@ -2183,12 +2601,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
         return 1;
 
     g_hwnd = CreateWindowExW(
-        0, wc.lpszClassName, L"Fairy-Stockfish GUI", WS_OVERLAPPEDWINDOW,
+        0, wc.lpszClassName, L"Fairy-Stockfish GUI", WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT, CW_USEDEFAULT, 1000, 760,
         nullptr, nullptr, instance, nullptr);
     if (!g_hwnd)
         return 1;
 
+    HMENU menu = CreateMenu();
+    HMENU animationMenu = CreatePopupMenu();
+    AppendMenuW(animationMenu, MF_STRING, IDM_ANIM_OFF, L"Off");
+    AppendMenuW(animationMenu, MF_STRING, IDM_ANIM_FAST, L"Fast (100 ms)");
+    AppendMenuW(animationMenu, MF_STRING | MF_CHECKED, IDM_ANIM_NORMAL, L"Normal (160 ms)");
+    AppendMenuW(animationMenu, MF_STRING, IDM_ANIM_SMOOTH, L"Smooth (240 ms)");
+    AppendMenuW(menu, MF_POPUP, reinterpret_cast<UINT_PTR>(animationMenu), L"Animation Speed");
+    SetMenu(g_hwnd, menu);
     ShowWindow(g_hwnd, showCommand);
     UpdateWindow(g_hwnd);
 
