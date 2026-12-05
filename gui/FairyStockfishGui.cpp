@@ -8,7 +8,7 @@
 // Build with build-windows.cmd (MSVC) or manually, e.g.:
 //   cl /std:c++17 /O2 /EHsc /utf-8 /DUNICODE /D_UNICODE \
 //      gui\FairyStockfishGui.cpp /Fe:Fairy-Stockfish-GUI.exe \
-//      /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib msimg32.lib winmm.lib
+//      /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib msimg32.lib winmm.lib gdiplus.lib
 //
 // This file is part of Fairy-Stockfish and licensed under the GNU GPL v3.
 
@@ -22,6 +22,8 @@
 #include <commctrl.h>
 #include <commdlg.h>
 #include <mmsystem.h>
+#include <objidl.h>
+#include <gdiplus.h>
 
 #include <algorithm>
 #include <atomic>
@@ -34,13 +36,17 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cwctype>
+#include <cstring>
+#include <memory>
 #include <map>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <tuple>
 #include <vector>
 
 #include "BoardAnimation.h"
+#include "PieceAssets.h"
 
 #pragma comment(lib, "user32.lib")
 #pragma comment(lib, "gdi32.lib")
@@ -49,6 +55,7 @@
 #pragma comment(lib, "shell32.lib")
 #pragma comment(lib, "msimg32.lib")
 #pragma comment(lib, "winmm.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 namespace {
 
@@ -187,12 +194,15 @@ bool g_evalIsMate = false;
 HFONT g_uiFont = nullptr;
 HFONT g_headingFont = nullptr;
 HFONT g_moveFont = nullptr;
-HFONT g_pieceFont = nullptr;
 HFONT g_letterFont = nullptr;
 HFONT g_coordFont = nullptr;
-int g_pieceFontSize = 0;
+int g_fontSquare = 0;
+bool g_gdiPlusReady = false;
+const wchar_t* g_pieceTheme = L"cburnett";
 struct SpriteSurface { HDC dc; HBITMAP bitmap; HGDIOBJ previous; };
-std::map<std::tuple<int, wchar_t, bool, bool>, SpriteSurface> g_spriteCache;
+struct SpriteSet { std::map<int, SpriteSurface> sizes; };
+std::map<std::tuple<int, wchar_t, bool, bool, std::wstring, bool>, SpriteSet> g_spriteCache;
+void clearSpriteCache();
 
 HBRUSH g_backgroundBrush = nullptr;
 HBRUSH g_headerBrush = nullptr;
@@ -884,6 +894,7 @@ void populateVariants() {
         select = 0;
     SendMessageW(g_variant, CB_SETCURSEL, select, 0);
     g_variantName = widen(g_variantList[select]);
+    if (g_variantName != previous) clearSpriteCache();
     InvalidateRect(g_variant, nullptr, TRUE);
 }
 
@@ -977,7 +988,9 @@ void doNewGame() {
 void requestNewGame() {
     if (!g_engineReady)
         return;
-    g_variantName = selectedVariant();
+    std::wstring selected = selectedVariant();
+    if (g_variantName != selected) clearSpriteCache();
+    g_variantName = selected;
     if (g_engineThinking) {
         g_pendingNewGame = true;
         g_pendingUndo = false;
@@ -1501,112 +1514,64 @@ void handleEngineLine(const std::string& line) {
 void clearSpriteCache() {
     GdiFlush();
     for (auto& entry : g_spriteCache) {
-        SpriteSurface& sprite = entry.second;
-        SelectObject(sprite.dc, sprite.previous);
-        DeleteObject(sprite.bitmap);
-        DeleteDC(sprite.dc);
+        for (auto& frame : entry.second.sizes) {
+            SpriteSurface& sprite = frame.second;
+            SelectObject(sprite.dc, sprite.previous);
+            DeleteObject(sprite.bitmap);
+            DeleteDC(sprite.dc);
+        }
     }
     g_spriteCache.clear();
 }
 
 void ensureFonts(int square) {
-    int wanted = std::max(12, square * 7 / 10);
-    if (g_pieceFont && g_pieceFontSize == wanted)
-        return;
+    if (g_letterFont && g_fontSquare == square) return;
     clearSpriteCache();
-    if (g_pieceFont)
-        DeleteObject(g_pieceFont);
-    if (g_letterFont)
-        DeleteObject(g_letterFont);
-    if (g_coordFont)
-        DeleteObject(g_coordFont);
-
-    g_pieceFont = CreateFontW(
-        -wanted, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI Symbol");
-    g_letterFont = CreateFontW(
-        -std::max(12, square / 2), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_coordFont = CreateFontW(
-        -std::max(10, square / 6), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
-        OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
-        DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
-    g_pieceFontSize = wanted;
+    if (g_letterFont) DeleteObject(g_letterFont);
+    if (g_coordFont) DeleteObject(g_coordFont);
+    g_letterFont = CreateFontW(-std::max(12, square / 2), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                               DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                               CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_coordFont = CreateFontW(-std::max(10, square / 6), 0, 0, 0, FW_BOLD, FALSE, FALSE, FALSE,
+                              DEFAULT_CHARSET, OUT_TT_PRECIS, CLIP_DEFAULT_PRECIS,
+                              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+    g_fontSquare = square;
 }
 
-wchar_t pieceGlyph(wchar_t ch, bool white) {
-    switch (std::towupper(ch)) {
-        case L'K': return white ? L'\u2654' : L'\u265A';
-        case L'Q': return white ? L'\u2655' : L'\u265B';
-        case L'R': return white ? L'\u2656' : L'\u265C';
-        case L'B': return white ? L'\u2657' : L'\u265D';
-        case L'N': return white ? L'\u2658' : L'\u265E';
-        case L'P': return white ? L'\u2659' : L'\u265F';
-        default: return 0;
-    }
-}
-
-void drawOutlinedText(HDC dc, const std::wstring& text, const RECT& rect, HFONT font,
-                      COLORREF fill, COLORREF outline) {
-    HGDIOBJ oldFont = SelectObject(dc, font);
-    SetBkMode(dc, TRANSPARENT);
-    const int flags = DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX;
-
-    SetTextColor(dc, outline);
-    for (int dx = -1; dx <= 1; ++dx) {
-        for (int dy = -1; dy <= 1; ++dy) {
-            if (dx == 0 && dy == 0)
-                continue;
-            RECT r = rect;
-            OffsetRect(&r, dx, dy);
-            DrawTextW(dc, text.c_str(), -1, &r, flags);
-        }
-    }
-    SetTextColor(dc, fill);
-    RECT r = rect;
-    DrawTextW(dc, text.c_str(), -1, &r, flags);
-    SelectObject(dc, oldFont);
-}
-
+// A labeled badge remains available for exotic custom pieces or missing art.
+// Standard and supported variant pieces never use a font glyph as artwork.
 void drawCell(HDC dc, const Cell& cell, const RECT& rect, int square) {
-    if (cell.empty)
-        return;
-
+    if (cell.empty) return;
     if (cell.wall) {
         HBRUSH brush = CreateSolidBrush(RGB(85, 85, 85));
         FillRect(dc, &rect, brush);
         DeleteObject(brush);
-        drawOutlinedText(dc, L"*", rect, g_letterFont, RGB(220, 220, 220), RGB(40, 40, 40));
         return;
     }
-
-    wchar_t glyph = pieceGlyph(cell.ch, cell.white);
-    std::wstring text;
-    HFONT font = g_letterFont;
-    if (glyph) {
-        text.assign(1, glyph);
-        font = g_pieceFont;
-    } else {
-        text.assign(1, std::towupper(cell.ch));
-    }
-
-    COLORREF fill = cell.white ? RGB(250, 250, 250) : RGB(25, 25, 25);
-    COLORREF outline = cell.white ? RGB(30, 30, 30) : RGB(235, 235, 235);
-    drawOutlinedText(dc, text, rect, font, fill, outline);
-
+    int inset = std::max(2, square / 8);
+    HBRUSH brush = CreateSolidBrush(cell.white ? RGB(245, 240, 224) : RGB(48, 55, 64));
+    HPEN pen = CreatePen(PS_SOLID, std::max(1, square / 35), cell.white ? RGB(55, 57, 61) : RGB(230, 225, 211));
+    HGDIOBJ oldBrush = SelectObject(dc, brush), oldPen = SelectObject(dc, pen);
+    Ellipse(dc, rect.left + inset, rect.top + inset, rect.right - inset, rect.bottom - inset);
+    SelectObject(dc, oldBrush); SelectObject(dc, oldPen);
+    DeleteObject(brush); DeleteObject(pen);
+    HGDIOBJ oldFont = SelectObject(dc, g_letterFont);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, cell.white ? RGB(35, 38, 42) : RGB(245, 240, 224));
+    std::wstring text(1, std::towupper(cell.ch));
+    RECT label = rect;
+    DrawTextW(dc, text.c_str(), -1, &label, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    SelectObject(dc, oldFont);
     if (cell.promoted) {
         int radius = std::max(3, square / 12);
-        int cx = rect.right - radius - 2;
-        int cy = rect.top + radius + 2;
-        HBRUSH brush = CreateSolidBrush(RGB(220, 40, 40));
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
-        Ellipse(dc, cx - radius, cy - radius, cx + radius, cy + radius);
-        SelectObject(dc, oldPen);
-        SelectObject(dc, oldBrush);
-        DeleteObject(brush);
+        HBRUSH marker = CreateSolidBrush(RGB(220, 40, 40));
+        HGDIOBJ previousBrush = SelectObject(dc, marker);
+        HGDIOBJ previousPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        Ellipse(dc, rect.right - 2 * radius - 2, rect.top + 2,
+                rect.right - 2, rect.top + 2 * radius + 2);
+        SelectObject(dc, previousPen);
+        SelectObject(dc, previousBrush);
+        DeleteObject(marker);
     }
 }
 
@@ -1624,68 +1589,119 @@ POINT squareCenter(int file, int rank) {
             g_boardRect.top + row * g_square + g_square / 2};
 }
 
-// Cache premultiplied sprites reconstructed from black/white renders. This
-// preserves antialiased edges without a coloured key halo and avoids rebuilding
-// glyphs and GDI objects on every animation frame.
-SpriteSurface* spriteFor(HDC dc, const Cell& cell) {
-    auto key = std::make_tuple(g_square, cell.ch, cell.white, cell.promoted);
+// Rasterize each image into a set of premultiplied sizes once per square size,
+// variant and orientation. AlphaBlend is then always 1:1, even during scaling
+// animations: no image decoding or stretching takes place in a frame.
+SpriteSet* spriteFor(HDC dc, const Cell& cell) {
+    if (!g_gdiPlusReady) return nullptr;
+    auto key = std::make_tuple(g_square, cell.ch, cell.white, cell.promoted, g_variantName, g_flipped);
     auto found = g_spriteCache.find(key);
     if (found != g_spriteCache.end()) return &found->second;
-    const int size = std::max(1, g_square);
-    BITMAPINFO info = {};
-    info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    info.bmiHeader.biWidth = size;
-    info.bmiHeader.biHeight = -size;
-    info.bmiHeader.biPlanes = 1;
-    info.bmiHeader.biBitCount = 32;
-    info.bmiHeader.biCompression = BI_RGB;
-    void* blackPixels = nullptr; void* whitePixels = nullptr;
-    HBITMAP black = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &blackPixels, nullptr, 0);
-    HBITMAP white = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &whitePixels, nullptr, 0);
-    HDC blackDC = CreateCompatibleDC(dc), whiteDC = CreateCompatibleDC(dc);
-    if (!black || !white || !blackDC || !whiteDC || !blackPixels || !whitePixels) {
-        if (black) DeleteObject(black);
-        if (white) DeleteObject(white);
-        if (blackDC) DeleteDC(blackDC);
-        if (whiteDC) DeleteDC(whiteDC);
-        return nullptr;
-    }
-    HGDIOBJ blackOld = SelectObject(blackDC, black);
-    HGDIOBJ whiteOld = SelectObject(whiteDC, white);
-    RECT rect = {0, 0, size, size};
-    FillRect(blackDC, &rect, static_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-    FillRect(whiteDC, &rect, static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
-    drawCell(blackDC, cell, rect, size);
-    drawCell(whiteDC, cell, rect, size);
-    GdiFlush();
-    auto* bp = static_cast<unsigned int*>(blackPixels);
-    auto* wp = static_cast<unsigned int*>(whitePixels);
-    for (int i = 0; i < size * size; ++i) {
-        unsigned b = bp[i], w = wp[i], alpha = 0;
-        for (int shift : {0, 8, 16}) {
-            int dark = (b >> shift) & 255, light = (w >> shift) & 255;
-            alpha = std::max(alpha, static_cast<unsigned>(255 - std::max(0, std::min(255, light - dark))));
+    PieceAsset asset = pieceAsset(g_variantName, cell.ch, cell.white, cell.promoted, g_flipped);
+    std::unique_ptr<Gdiplus::Bitmap> source;
+    if (!asset.path.empty()) {
+        std::wstring path = moduleDirectory() + L"\\assets\\pieces\\" + g_pieceTheme + L"\\" + asset.path;
+        std::replace(path.begin(), path.end(), L'/', L'\\');
+        source.reset(new Gdiplus::Bitmap(path.c_str()));
+        if (source->GetLastStatus() != Gdiplus::Ok || !source->GetWidth() || !source->GetHeight()) {
+            appendConsole(L"Piece image unavailable; using a badge: " + path);
+            source.reset();
         }
-        unsigned red = std::min((b >> 16) & 255, alpha);
-        unsigned green = std::min((b >> 8) & 255, alpha);
-        unsigned blue = std::min(b & 255, alpha);
-        bp[i] = (alpha << 24) | (red << 16) | (green << 8) | blue;
     }
-    SelectObject(whiteDC, whiteOld);
-    DeleteDC(whiteDC);
-    DeleteObject(white);
-    return &g_spriteCache.emplace(key, SpriteSurface{blackDC, black, blackOld}).first->second;
+    std::vector<int> sizes = {g_square};
+    for (int i = 0; i <= 16; ++i)
+        sizes.push_back(std::max(1, static_cast<int>(g_square * (0.6 + i * 0.03) + 0.5)));
+    std::sort(sizes.begin(), sizes.end());
+    sizes.erase(std::unique(sizes.begin(), sizes.end()), sizes.end());
+    SpriteSet set;
+    for (int size : sizes) {
+        Gdiplus::Bitmap scaled(size, size, PixelFormat32bppPARGB);
+        if (scaled.GetLastStatus() != Gdiplus::Ok) continue;
+        {
+            Gdiplus::Graphics graphics(&scaled);
+            if (graphics.GetLastStatus() != Gdiplus::Ok) continue;
+            graphics.Clear(Gdiplus::Color(0, 0, 0, 0));
+            graphics.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+            graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBicubic);
+            graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+            if (source) {
+                graphics.DrawImage(source.get(), Gdiplus::Rect(0, 0, size, size), 0, 0,
+                                   source->GetWidth(), source->GetHeight(), Gdiplus::UnitPixel);
+            } else {
+                Gdiplus::Color fill = cell.white ? Gdiplus::Color(255, 245, 240, 224) : Gdiplus::Color(255, 48, 55, 64);
+                Gdiplus::Color ink = cell.white ? Gdiplus::Color(255, 35, 38, 42) : Gdiplus::Color(255, 245, 240, 224);
+                Gdiplus::SolidBrush background(fill), textBrush(ink);
+                Gdiplus::Pen outline(ink, std::max(1.0f, size / 35.0f));
+                Gdiplus::RectF badge(size * 0.12f, size * 0.12f, size * 0.76f, size * 0.76f);
+                graphics.FillEllipse(&background, badge);
+                graphics.DrawEllipse(&outline, badge);
+                Gdiplus::FontFamily family(L"Segoe UI");
+                Gdiplus::Font font(&family, size * 0.52f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+                Gdiplus::StringFormat format;
+                format.SetAlignment(Gdiplus::StringAlignmentCenter);
+                format.SetLineAlignment(Gdiplus::StringAlignmentCenter);
+                std::wstring text(1, std::towupper(cell.ch));
+                Gdiplus::RectF box(0, 0, static_cast<Gdiplus::REAL>(size), static_cast<Gdiplus::REAL>(size));
+                graphics.DrawString(text.c_str(), 1, &font, box, &format, &textBrush);
+            }
+            if (cell.promoted && (!asset.showsPromotion || !source)) {
+                Gdiplus::SolidBrush marker(Gdiplus::Color(255, 220, 40, 40));
+                float d = std::max(6.0f, size * 0.16f);
+                graphics.FillEllipse(&marker, size - d - 2.0f, 2.0f, d, d);
+            }
+            graphics.Flush(Gdiplus::FlushIntentionSync);
+        } // Graphics must be destroyed before locking the bitmap.
+        Gdiplus::BitmapData data = {};
+        Gdiplus::Rect area(0, 0, size, size);
+        if (scaled.LockBits(&area, Gdiplus::ImageLockModeRead, PixelFormat32bppPARGB, &data) != Gdiplus::Ok) continue;
+        BITMAPINFO info = {};
+        info.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+        void* pixels = nullptr;
+        HBITMAP bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        HDC spriteDC = CreateCompatibleDC(dc);
+        if (!bitmap || !spriteDC || !pixels) {
+            if (bitmap) DeleteObject(bitmap);
+            if (spriteDC) DeleteDC(spriteDC);
+            scaled.UnlockBits(&data);
+            continue;
+        }
+        for (int y = 0; y < size; ++y)
+            std::memcpy(static_cast<unsigned char*>(pixels) + y * size * 4,
+                        static_cast<const unsigned char*>(data.Scan0) + y * data.Stride, size * 4);
+        scaled.UnlockBits(&data);
+        HGDIOBJ previous = SelectObject(spriteDC, bitmap);
+        set.sizes.emplace(size, SpriteSurface{spriteDC, bitmap, previous});
+    }
+    if (set.sizes.empty()) return nullptr;
+    return &g_spriteCache.emplace(key, std::move(set)).first->second;
 }
 
 void drawSprite(HDC dc, const Cell& cell, double x, double y, double scale, double opacity) {
     if (cell.empty || opacity <= 0.0) return;
-    SpriteSurface* sprite = spriteFor(dc, cell);
-    if (!sprite) return;
-    int dest = std::max(1, static_cast<int>(g_square * scale + 0.5));
+    SpriteSet* set = spriteFor(dc, cell);
+    if (!set) {
+        RECT fallback = {static_cast<LONG>(x - g_square / 2), static_cast<LONG>(y - g_square / 2),
+                         static_cast<LONG>(x + g_square / 2), static_cast<LONG>(y + g_square / 2)};
+        drawCell(dc, cell, fallback, g_square);
+        return;
+    }
+    int wanted = std::max(1, static_cast<int>(g_square * scale + 0.5));
+    auto frame = set->sizes.lower_bound(wanted);
+    if (frame == set->sizes.end()) --frame;
+    else if (frame != set->sizes.begin()) {
+        auto previous = std::prev(frame);
+        if (wanted - previous->first < frame->first - wanted) frame = previous;
+    }
+    int size = frame->first;
     BYTE alpha = static_cast<BYTE>(std::max(0.0, std::min(1.0, opacity)) * 255.0);
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, alpha, AC_SRC_ALPHA};
-    AlphaBlend(dc, static_cast<int>(x - dest / 2.0), static_cast<int>(y - dest / 2.0),
-               dest, dest, sprite->dc, 0, 0, g_square, g_square, blend);
+    AlphaBlend(dc, static_cast<int>(x - size / 2.0), static_cast<int>(y - size / 2.0),
+               size, size, frame->second.dc, 0, 0, size, size, blend);
 }
 
 void drawBoard(HDC dc) {
@@ -2324,6 +2340,7 @@ void onCommand(WPARAM wParam, LPARAM lParam) {
         requestUndo();
     } else if (id == IDC_FLIP && notification == BN_CLICKED) {
         g_flipped = !g_flipped;
+        clearSpriteCache();
         InvalidateRect(g_hwnd, nullptr, FALSE);
     } else if (id == IDC_ENGINE_MOVE && notification == BN_CLICKED) {
         startEngineThink();
@@ -2552,8 +2569,6 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                 DeleteDC(g_backDC);
                 g_backDC = nullptr;
             }
-            if (g_pieceFont)
-                DeleteObject(g_pieceFont);
             if (g_letterFont)
                 DeleteObject(g_letterFont);
             if (g_coordFont)
@@ -2583,6 +2598,15 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     g_inst = instance;
+    // GDI+ is initialized once for the process and outlives all sprite caches.
+    struct GdiPlusLifetime {
+        ULONG_PTR token = 0;
+        GdiPlusLifetime() {
+            Gdiplus::GdiplusStartupInput input;
+            g_gdiPlusReady = Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok;
+        }
+        ~GdiPlusLifetime() { if (g_gdiPlusReady) Gdiplus::GdiplusShutdown(token); }
+    } gdiplus;
     SetProcessDPIAware();
 
     INITCOMMONCONTROLSEX icc = {0};
@@ -2617,6 +2641,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     SetMenu(g_hwnd, menu);
     ShowWindow(g_hwnd, showCommand);
     UpdateWindow(g_hwnd);
+    if (!g_gdiPlusReady) appendConsole(L"GDI+ unavailable; using labeled piece badges.");
 
     if (!startEngine())
         setStatus(L"Engine launch failed; see Console.");

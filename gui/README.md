@@ -113,3 +113,38 @@ the animation snaps to the newest engine position and that the GUI remains
 responsive with the console open during analysis. These visual and frame-rate
 checks require Windows and a real display; cross-compilation alone cannot verify
 them.
+
+## Offline piece artwork
+
+The GUI uses the bundled Cburnett chess artwork, Cburnett-derived Amazon,
+Archbishop/Janus and Chancellor compounds, Shogi pieces, and Xiangqi pieces.
+`build-windows.cmd` copies `assets\pieces\cburnett` next to the GUI under
+`build\windows\assets\pieces\cburnett`; keep that directory with the GUI
+when moving or distributing it. No artwork is downloaded at runtime. The theme's
+`README.md` and `licenses` directory contain attribution and license terms.
+
+GDI+ decodes the transparent PNGs and caches high-quality prescaled bitmaps for
+the current square size and animation scale levels. The cache is recreated on
+resize, variant change or board flip. The GUI uses a labeled badge if an image
+is missing or a piece has no known artwork, rather than trying to guess the
+meaning of an unknown fairy letter. FEN letters are mapped per known built-in
+variant family; for user-defined variants the engine does not supply enough
+piece-identity metadata for the GUI to infer every custom meaning. Standard
+chess letters use Cburnett by default. Shogi faces rotate with the board, and
+promoted Shogi art is selected where available. Crazyhouse-style promotion
+markers remain visible. The theme directory is isolated for future themes; the
+current GUI does not yet offer a piece-set selector.
+
+To check the portable mappings and the packaged PNG inventory on Linux:
+
+```sh
+c++ -std=c++17 -O0 tests/gui_piece_assets.cpp -o /tmp/gui_piece_assets
+/tmp/gui_piece_assets
+python3 tests/check_piece_assets.py
+```
+
+On Windows, build the GUI and check both colors at multiple window sizes and
+DPI settings. Test a Capablanca/Janus compound, a promoted Shogi piece, board
+flipping, Xiangqi and a custom unknown piece, as well as move/drag animations.
+Temporarily remove one PNG to check the labeled fallback and console warning,
+then restore it. Visual output and Windows packaging still need a Windows run.

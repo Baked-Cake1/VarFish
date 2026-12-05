@@ -82,6 +82,8 @@ if "%BUILD_ENGINE%"=="1" call :build_engine
 if errorlevel 1 goto :failed
 if "%BUILD_GUI%"=="1" call :build_gui
 if errorlevel 1 goto :failed
+if "%BUILD_GUI%"=="1" call :copy_piece_assets
+if errorlevel 1 goto :failed
 
 if exist "%ROOT%\src\variants.ini" copy /y "%ROOT%\src\variants.ini" "%OUT%\variants.ini" >nul
 if errorlevel 1 goto :failed
@@ -179,7 +181,7 @@ pushd "%ROOT%"
 if errorlevel 1 exit /b 1
 echo.
 echo Building the Fairy-Stockfish graphical interface...
-cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /I"%ROOT%\src" /Fe"%OUT%\Fairy-Stockfish-GUI.staged.exe" gui\FairyStockfishGui.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib msimg32.lib winmm.lib
+cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /I"%ROOT%\src" /Fe"%OUT%\Fairy-Stockfish-GUI.staged.exe" gui\FairyStockfishGui.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib msimg32.lib winmm.lib gdiplus.lib
 set "BUILD_RC=%ERRORLEVEL%"
 popd
 if not "%BUILD_RC%"=="0" (
@@ -188,6 +190,19 @@ if not "%BUILD_RC%"=="0" (
 )
 call :publish_executable "%OUT%\Fairy-Stockfish-GUI.staged.exe" "%OUT%\Fairy-Stockfish-GUI.exe" GUI
 if errorlevel 1 exit /b 1
+exit /b 0
+
+:copy_piece_assets
+rem Bundle PNGs and the corresponding source/licence so the GUI works offline.
+if not exist "%ROOT%\assets\pieces\cburnett\standard\wK.png" (
+    echo Bundled piece artwork is missing.
+    exit /b 1
+)
+xcopy "%ROOT%\assets\pieces\cburnett\*" "%OUT%\assets\pieces\cburnett\" /E /I /Y /Q >nul
+if errorlevel 1 (
+    echo Failed to copy the bundled piece artwork.
+    exit /b 1
+)
 exit /b 0
 
 :publish_executable
