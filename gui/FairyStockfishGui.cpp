@@ -23,6 +23,10 @@
 #include <commdlg.h>
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <cctype>
 #include <cmath>
 #include <cstdio>
@@ -57,12 +61,20 @@ enum {
     IDC_LOAD_VARIANTS,
     IDC_MOVE_LIST,
     IDC_STATUS,
+    IDC_CONSOLE_TOGGLE,
+    IDC_CONSOLE_CLEAR,
+    IDC_CONSOLE,
     IDC_HAND_BASE = 2000,
     IDT_ENGINE_STARTUP = 3001
 };
 
 const UINT WM_APP_ENGINE_LINE = WM_APP + 1;
 const UINT WM_APP_ENGINE_EXIT = WM_APP + 2;
+const UINT WM_APP_ENGINE_LOG = WM_APP + 3;
+const UINT WM_APP_ENGINE_LAUNCHED = WM_APP + 4;
+const UINT WM_APP_ENGINE_FAILED = WM_APP + 5;
+using Clock = std::chrono::steady_clock;
+struct EngineLine { std::string text; bool error; Clock::time_point time; };
 
 struct Cell {
     bool empty = true;
@@ -84,11 +96,24 @@ HWND g_variantLabel = nullptr;
 HWND g_modeLabel = nullptr;
 HWND g_moveLabel = nullptr;
 HWND g_timeLabel = nullptr;
+HWND g_console = nullptr;
+bool g_consoleVisible = true;
+std::vector<std::wstring> g_stderrLines;
+Clock::time_point g_spawnTime, g_uciTime;
+int g_startupPhase = 0;
 
 HANDLE g_engineProcess = nullptr;
 HANDLE g_engineIn = nullptr;   // write end of the engine's stdin
 HANDLE g_engineOut = nullptr;  // read end of the engine's stdout
 HANDLE g_readerThread = nullptr;
+HANDLE g_errorOut = nullptr;
+HANDLE g_errorThread = nullptr;
+HANDLE g_writerThread = nullptr;
+HANDLE g_startThread = nullptr;
+std::mutex g_queueMutex;
+std::condition_variable g_queueChanged;
+std::deque<std::string> g_commands;
+bool g_writerStopping = false;
 std::wstring g_engineDir;
 std::wstring g_evalFile;
 
@@ -284,137 +309,205 @@ std::wstring findEngine() {
 // ---------------------------------------------------------------------------
 void shutdownEngine();
 
-void sendEngine(const std::string& command) {
-    if (!g_engineIn)
-        return;
-    std::string data = command + "\n";
-    DWORD written = 0;
-    WriteFile(g_engineIn, data.data(), static_cast<DWORD>(data.size()), &written, nullptr);
+void postLog(const std::wstring& text) {
+    auto* message = new std::wstring(text);
+    if (!PostMessageW(g_hwnd, WM_APP_ENGINE_LOG, 0, reinterpret_cast<LPARAM>(message)))
+        delete message;
 }
 
-DWORD WINAPI readerThreadProc(LPVOID) {
+void appendConsole(const std::wstring& text) {
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    wchar_t stamp[32];
+    swprintf(stamp, 32, L"[%02u:%02u:%02u.%03u] ", now.wHour, now.wMinute,
+             now.wSecond, now.wMilliseconds);
+    std::wstring entry = std::wstring(stamp) + text + L"\r\n";
+    // Keep the native edit control bounded during long analysis sessions.
+    int length = GetWindowTextLengthW(g_console);
+    if (length > 1000000) {
+        SendMessageW(g_console, EM_SETSEL, 0, 250000);
+        SendMessageW(g_console, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
+    }
+    length = GetWindowTextLengthW(g_console);
+    SendMessageW(g_console, EM_SETSEL, length, length);
+    SendMessageW(g_console, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(entry.c_str()));
+    SendMessageW(g_console, EM_SCROLLCARET, 0, 0);
+}
+
+void sendEngine(const std::string& command) {
+    std::lock_guard<std::mutex> lock(g_queueMutex);
+    if (g_writerStopping) return;
+    g_commands.push_back(command);
+    g_queueChanged.notify_one();
+}
+
+DWORD WINAPI writerThreadProc(LPVOID input) {
+    HANDLE pipe = static_cast<HANDLE>(input);
+    for (;;) {
+        std::string command;
+        {
+            std::unique_lock<std::mutex> lock(g_queueMutex);
+            g_queueChanged.wait(lock, [] { return g_writerStopping || !g_commands.empty(); });
+            if (g_writerStopping) break;
+            command = g_commands.front();
+            g_commands.pop_front();
+        }
+        postLog(L">> " + widen(command));
+        std::string data = command + "\n";
+        size_t offset = 0;
+        while (offset < data.size()) {
+            DWORD written = 0;
+            if (!WriteFile(pipe, data.data() + offset, static_cast<DWORD>(data.size() - offset), &written, nullptr) || !written) {
+                postLog(L"stdin write failed (Windows error " + std::to_wstring(GetLastError()) + L")");
+                return 0;
+            }
+            offset += written;
+        }
+    }
+    return 0;
+}
+
+struct ReaderArgs { HANDLE pipe; bool error; };
+DWORD WINAPI readerThreadProc(LPVOID arg) {
+    ReaderArgs args = *static_cast<ReaderArgs*>(arg);
+    delete static_cast<ReaderArgs*>(arg);
     char buffer[4096];
     std::string pending;
     DWORD read = 0;
-    while (!g_shuttingDown && g_engineOut &&
-           ReadFile(g_engineOut, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+    auto deliver = [&](const std::string& line) {
+        auto* item = new EngineLine{line, args.error, Clock::now()};
+        if (!PostMessageW(g_hwnd, WM_APP_ENGINE_LINE, 0, reinterpret_cast<LPARAM>(item)))
+            delete item;
+    };
+    while (ReadFile(args.pipe, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
         pending.append(buffer, read);
         size_t pos;
         while ((pos = pending.find('\n')) != std::string::npos) {
             std::string line = pending.substr(0, pos);
             pending.erase(0, pos + 1);
-            if (!line.empty() && line.back() == '\r')
-                line.pop_back();
-            if (g_hwnd)
-                PostMessageW(g_hwnd, WM_APP_ENGINE_LINE, 0,
-                             reinterpret_cast<LPARAM>(new std::string(line)));
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            deliver(line);
         }
     }
-    if (g_hwnd)
-        PostMessageW(g_hwnd, WM_APP_ENGINE_EXIT, 0, 0);
+    if (!pending.empty()) deliver(pending);
+    if (!args.error) PostMessageW(g_hwnd, WM_APP_ENGINE_EXIT, 0, 0);
+    return 0;
+}
+
+// All potentially slow filesystem/process setup happens off the window thread.
+DWORD WINAPI startEngineThread(LPVOID parameter) {
+    std::wstring exe = *static_cast<std::wstring*>(parameter);
+    delete static_cast<std::wstring*>(parameter);
+    size_t slash = exe.find_last_of(L"\\/");
+    g_engineDir = slash == std::wstring::npos ? L"." : exe.substr(0, slash);
+    g_evalFile = findNetIn(g_engineDir);
+    postLog(g_evalFile.empty() ? L"No adjacent nn-*.nnue found." : L"Adjacent NNUE: " + g_evalFile);
+    SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
+    HANDLE inRead = nullptr, inWrite = nullptr, outRead = nullptr, outWrite = nullptr;
+    HANDLE errRead = nullptr, errWrite = nullptr;
+    auto close = [](HANDLE h) { if (h) CloseHandle(h); };
+    if (!CreatePipe(&inRead, &inWrite, &sa, 0) ||
+        !CreatePipe(&outRead, &outWrite, &sa, 0) ||
+        !CreatePipe(&errRead, &errWrite, &sa, 0) ||
+        !SetHandleInformation(inWrite, HANDLE_FLAG_INHERIT, 0) ||
+        !SetHandleInformation(outRead, HANDLE_FLAG_INHERIT, 0) ||
+        !SetHandleInformation(errRead, HANDLE_FLAG_INHERIT, 0)) {
+        DWORD error = GetLastError();
+        close(inRead); close(inWrite); close(outRead); close(outWrite); close(errRead); close(errWrite);
+        postLog(L"Pipe setup failed (Windows error " + std::to_wstring(error) + L")");
+        PostMessageW(g_hwnd, WM_APP_ENGINE_FAILED, 0, 0);
+        return 0;
+    }
+    STARTUPINFOW si = {0};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = inRead; si.hStdOutput = outWrite; si.hStdError = errWrite;
+    PROCESS_INFORMATION pi = {0};
+    std::wstring commandLine = L"\"" + exe + L"\"";
+    std::vector<wchar_t> cmd(commandLine.begin(), commandLine.end());
+    cmd.push_back(L'\0');
+    auto spawn = Clock::now();
+    BOOL ok = CreateProcessW(exe.c_str(), cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
+                             nullptr, g_engineDir.c_str(), &si, &pi);
+    DWORD error = ok ? 0 : GetLastError();
+    close(inRead); close(outWrite); close(errWrite);
+    if (!ok) {
+        close(inWrite); close(outRead); close(errRead);
+        postLog(L"Launch failed (Windows error " + std::to_wstring(error) + L")");
+        PostMessageW(g_hwnd, WM_APP_ENGINE_FAILED, 0, 0);
+        return 0;
+    }
+    g_engineProcess = pi.hProcess; g_engineIn = inWrite; g_engineOut = outRead; g_errorOut = errRead;
+    CloseHandle(pi.hThread);
+    g_spawnTime = spawn;
+    postLog(L"Process launched, PID " + std::to_wstring(pi.dwProcessId));
+    PostMessageW(g_hwnd, WM_APP_ENGINE_LAUNCHED, 0, 0);
+    auto startReader = [](HANDLE pipe, bool isError) -> HANDLE {
+        auto* args = new ReaderArgs{pipe, isError};
+        HANDLE thread = CreateThread(nullptr, 0, readerThreadProc, args, 0, nullptr);
+        if (!thread) delete args;
+        return thread;
+    };
+    g_readerThread = startReader(outRead, false);
+    g_errorThread = startReader(errRead, true);
+    g_writerThread = CreateThread(nullptr, 0, writerThreadProc, inWrite, 0, nullptr);
+    if (!g_readerThread || !g_errorThread || !g_writerThread) {
+        postLog(L"Failed to start engine I/O thread (Windows error " + std::to_wstring(GetLastError()) + L")");
+        TerminateProcess(g_engineProcess, 1);
+        PostMessageW(g_hwnd, WM_APP_ENGINE_FAILED, 0, 0);
+        return 0;
+    }
+    // Loading before uci ensures the advertised variant list includes the file.
+    std::wstring variantsPath = g_engineDir + L"\\variants.ini";
+    if (fileExists(variantsPath)) sendEngine("load variants.ini");
+    else postLog(L"No variants.ini beside engine; using built-in variants.");
+    sendEngine("uci");
     return 0;
 }
 
 bool startEngine() {
     std::wstring exe = findEngine();
-    if (exe.empty())
-        return false;
-
-    size_t slash = exe.find_last_of(L"\\/");
-    g_engineDir = slash == std::wstring::npos ? L"." : exe.substr(0, slash);
-    g_evalFile = findNetIn(g_engineDir);
-
-    SECURITY_ATTRIBUTES sa = {0};
-    sa.nLength = sizeof(sa);
-    sa.bInheritHandle = TRUE;
-
-    HANDLE childInRead = nullptr, childInWrite = nullptr;
-    HANDLE childOutRead = nullptr, childOutWrite = nullptr;
-    if (!CreatePipe(&childInRead, &childInWrite, &sa, 0) ||
-        !CreatePipe(&childOutRead, &childOutWrite, &sa, 0)) {
-        MessageBoxW(g_hwnd, L"Failed to create pipes for the engine process.",
-                    L"Fairy-Stockfish GUI", MB_OK | MB_ICONERROR);
+    if (exe.empty()) { appendConsole(L"No engine executable selected."); return false; }
+    wchar_t full[MAX_PATH];
+    DWORD n = GetFullPathNameW(exe.c_str(), MAX_PATH, full, nullptr);
+    if (n && n < MAX_PATH) exe = full;
+    appendConsole(L"Engine executable: " + exe);
+    auto* path = new std::wstring(exe);
+    g_startThread = CreateThread(nullptr, 0, startEngineThread, path, 0, nullptr);
+    if (!g_startThread) {
+        DWORD error = GetLastError(); delete path;
+        appendConsole(L"Startup thread failed (Windows error " + std::to_wstring(error) + L")");
         return false;
     }
-    SetHandleInformation(childInWrite, HANDLE_FLAG_INHERIT, 0);
-    SetHandleInformation(childOutRead, HANDLE_FLAG_INHERIT, 0);
-
-    STARTUPINFOW si = {0};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESTDHANDLES;
-    si.hStdInput = childInRead;
-    si.hStdOutput = childOutWrite;
-    si.hStdError = childOutWrite;
-
-    PROCESS_INFORMATION pi = {0};
-    std::wstring commandLine = L"\"" + exe + L"\"";
-    std::vector<wchar_t> cmdBuffer(commandLine.begin(), commandLine.end());
-    cmdBuffer.push_back(L'\0');
-
-    BOOL ok = CreateProcessW(
-        exe.c_str(), cmdBuffer.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW,
-        nullptr, g_engineDir.c_str(), &si, &pi);
-
-    CloseHandle(childInRead);
-    CloseHandle(childOutWrite);
-
-    if (!ok) {
-        CloseHandle(childInWrite);
-        CloseHandle(childOutRead);
-        MessageBoxW(g_hwnd, L"Failed to start the Fairy-Stockfish engine.",
-                    L"Fairy-Stockfish GUI", MB_OK | MB_ICONERROR);
-        return false;
-    }
-
-    g_engineProcess = pi.hProcess;
-    g_engineIn = childInWrite;
-    g_engineOut = childOutRead;
-    CloseHandle(pi.hThread);
-
-    g_readerThread = CreateThread(nullptr, 0, readerThreadProc, nullptr, 0, nullptr);
-    if (!g_readerThread) {
-        MessageBoxW(g_hwnd, L"Failed to start the engine output reader.",
-                    L"Fairy-Stockfish GUI", MB_OK | MB_ICONERROR);
-        shutdownEngine();
-        return false;
-    }
-    SetTimer(g_hwnd, IDT_ENGINE_STARTUP, 20000, nullptr);
-
-    // Load the optional variant configuration shipped next to the engine.
-    std::wstring variantsPath = g_engineDir + L"\\variants.ini";
-    if (fileExists(variantsPath))
-        sendEngine("load variants.ini");
-    sendEngine("uci");
     return true;
 }
 
 void shutdownEngine() {
-    if (g_shuttingDown)
-        return;
-    if (g_hwnd)
-        KillTimer(g_hwnd, IDT_ENGINE_STARTUP);
+    if (g_shuttingDown) return;
     g_shuttingDown = true;
-
-    if (g_engineIn) {
-        sendEngine("quit");
-        CloseHandle(g_engineIn);
-        g_engineIn = nullptr;
+    KillTimer(g_hwnd, IDT_ENGINE_STARTUP);
+    if (g_startThread) { WaitForSingleObject(g_startThread, INFINITE); CloseHandle(g_startThread); g_startThread = nullptr; }
+    {
+        std::lock_guard<std::mutex> lock(g_queueMutex);
+        g_writerStopping = true;
+        g_commands.clear();
     }
-    if (g_engineProcess) {
-        WaitForSingleObject(g_engineProcess, 750);
-        TerminateProcess(g_engineProcess, 0);
-        CloseHandle(g_engineProcess);
-        g_engineProcess = nullptr;
-    }
-    if (g_engineOut) {
-        CloseHandle(g_engineOut);
-        g_engineOut = nullptr;
-    }
-    if (g_readerThread) {
-        WaitForSingleObject(g_readerThread, 500);
-        CloseHandle(g_readerThread);
-        g_readerThread = nullptr;
-    }
+    g_queueChanged.notify_all();
+    // Termination also releases a writer blocked on a full stdin pipe and readers.
+    if (g_engineProcess) { TerminateProcess(g_engineProcess, 0); WaitForSingleObject(g_engineProcess, INFINITE); }
+    if (g_writerThread) { WaitForSingleObject(g_writerThread, INFINITE); CloseHandle(g_writerThread); }
+    if (g_readerThread) { WaitForSingleObject(g_readerThread, INFINITE); CloseHandle(g_readerThread); }
+    if (g_errorThread) { WaitForSingleObject(g_errorThread, INFINITE); CloseHandle(g_errorThread); }
+    if (g_engineIn) CloseHandle(g_engineIn);
+    if (g_engineOut) CloseHandle(g_engineOut);
+    if (g_errorOut) CloseHandle(g_errorOut);
+    if (g_engineProcess) CloseHandle(g_engineProcess);
+    // Release any posted messages not dispatched before the window is destroyed.
+    MSG msg;
+    while (PeekMessageW(&msg, g_hwnd, WM_APP_ENGINE_LINE, WM_APP_ENGINE_LINE, PM_REMOVE))
+        delete reinterpret_cast<EngineLine*>(msg.lParam);
+    while (PeekMessageW(&msg, g_hwnd, WM_APP_ENGINE_LOG, WM_APP_ENGINE_LOG, PM_REMOVE))
+        delete reinterpret_cast<std::wstring*>(msg.lParam);
 }
 
 // ---------------------------------------------------------------------------
@@ -674,8 +767,6 @@ void doNewGame() {
     g_lastTo.clear();
 
     sendEngine("ucinewgame");
-    if (!g_evalFile.empty())
-        sendEngine("setoption name EvalFile value " + narrow(g_evalFile));
     sendEngine("setoption name UCI_Variant value " + narrow(g_variantName));
     refreshPosition();
     setStatus(L"New game: " + g_variantName);
@@ -980,6 +1071,8 @@ void handleEngineLine(const std::string& line) {
             g_reloading = false;
             doNewGame();
         } else if (!g_started) {
+            if (!g_evalFile.empty())
+                sendEngine("setoption name EvalFile value " + narrow(g_evalFile));
             sendEngine("isready");
         }
         return;
@@ -1589,6 +1682,10 @@ void layout() {
     GetClientRect(g_hwnd, &client);
     int width = client.right;
     int height = client.bottom;
+    int consoleHeight = g_consoleVisible ? 180 : 0;
+    MoveWindow(g_console, 14, height - 38 - consoleHeight + 36, width - 28, std::max(0, consoleHeight - 40), TRUE);
+    MoveWindow(GetDlgItem(g_hwnd, IDC_CONSOLE_CLEAR), width - 94, height - 38 - consoleHeight + 3, 80, 29, TRUE);
+    height -= consoleHeight;
 
     const int statusHeight = 38;
     const int toolbarHeight = 132;
@@ -1680,6 +1777,11 @@ void createControls(HWND hwnd) {
     g_moveList = makeControl(0, L"LISTBOX", L"",
                              LBS_NOTIFY | LBS_OWNERDRAWFIXED | LBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP,
                              IDC_MOVE_LIST);
+    makeControl(0, L"BUTTON", L"Console", BS_OWNERDRAW | WS_TABSTOP, IDC_CONSOLE_TOGGLE);
+    makeControl(0, L"BUTTON", L"Clear", BS_OWNERDRAW | WS_TABSTOP, IDC_CONSOLE_CLEAR);
+    g_console = makeControl(WS_EX_CLIENTEDGE, L"EDIT", L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL | WS_TABSTOP, IDC_CONSOLE);
+    SendMessageW(g_console, EM_SETLIMITTEXT, 1200000, 0);
+    SendMessageW(g_console, WM_SETFONT, reinterpret_cast<WPARAM>(g_moveFont), TRUE);
     g_status = makeControl(0, L"STATIC", L"Connecting to Fairy-Stockfish...", SS_OWNERDRAW, IDC_STATUS);
     SendMessageW(g_variantLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
     SendMessageW(g_modeLabel, WM_SETFONT, reinterpret_cast<WPARAM>(g_headingFont), TRUE);
@@ -1724,6 +1826,7 @@ void layoutToolbar() {
     MoveWindow(g_moveEdit, 10, 78, 128, 28, TRUE);
     MoveWindow(GetDlgItem(g_hwnd, IDC_MOVE_PLAY), 144, 76, 62, 32, TRUE);
 
+    MoveWindow(GetDlgItem(g_hwnd, IDC_CONSOLE_TOGGLE), 490, 76, 100, 32, TRUE);
     MoveWindow(g_timeLabel, 244, 61, 150, 15, TRUE);
     MoveWindow(g_timeEdit, 244, 78, 76, 28, TRUE);
     MoveWindow(GetDlgItem(g_hwnd, IDC_LOAD_VARIANTS), 330, 76, 146, 32, TRUE);
@@ -1733,7 +1836,14 @@ void onCommand(WPARAM wParam, LPARAM lParam) {
     int id = LOWORD(wParam);
     int notification = HIWORD(wParam);
 
-    if (id == IDC_NEW && notification == BN_CLICKED) {
+    if (id == IDC_CONSOLE_TOGGLE && notification == BN_CLICKED) {
+        g_consoleVisible = !g_consoleVisible;
+        ShowWindow(g_console, g_consoleVisible ? SW_SHOW : SW_HIDE);
+        ShowWindow(GetDlgItem(g_hwnd, IDC_CONSOLE_CLEAR), g_consoleVisible ? SW_SHOW : SW_HIDE);
+        layout();
+    } else if (id == IDC_CONSOLE_CLEAR && notification == BN_CLICKED) {
+        SetWindowTextW(g_console, L"");
+    } else if (id == IDC_NEW && notification == BN_CLICKED) {
         requestNewGame();
     } else if (id == IDC_UNDO && notification == BN_CLICKED) {
         requestUndo();
@@ -1760,7 +1870,7 @@ void onCommand(WPARAM wParam, LPARAM lParam) {
         SetWindowTextW(g_moveEdit, L"");
         applyMove(move);
     } else if (id == IDC_LOAD_VARIANTS && notification == BN_CLICKED) {
-        if (g_engineThinking || g_awaitingPerft) {
+        if (!g_engineReady || g_reloading || g_engineThinking || g_awaitingPerft) {
             setStatus(L"Please wait until the engine finishes its current task.");
             return;
         }
@@ -1824,9 +1934,12 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             drawOwnerItem(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
         case WM_TIMER:
-            if (wParam == IDT_ENGINE_STARTUP && !g_engineReady) {
+            if (wParam == IDT_ENGINE_STARTUP && g_startupPhase) {
                 KillTimer(hwnd, IDT_ENGINE_STARTUP);
-                setStatus(L"Engine startup timed out. Check the engine executable and variants.ini beside it.");
+                appendConsole(std::wstring(L"WARNING: 10 seconds waiting for ") + (g_startupPhase == 1 ? L"uciok" : L"readyok") + L". Captured stderr:");
+                if (g_stderrLines.empty()) appendConsole(L"(no stderr received)");
+                else for (const auto& line : g_stderrLines) appendConsole(L"stderr: " + line);
+                setStatus(L"Engine startup is taking longer than expected; see Console.");
             }
             return 0;
         case WM_CTLCOLOREDIT: {
@@ -1857,16 +1970,50 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             return 0;
         case WM_ERASEBKGND:
             return 1;
+        case WM_APP_ENGINE_LOG: {
+            auto* text = reinterpret_cast<std::wstring*>(lParam);
+            appendConsole(*text); delete text;
+            return 0;
+        }
+        case WM_APP_ENGINE_LAUNCHED:
+            g_startupPhase = 1;
+            SetTimer(hwnd, IDT_ENGINE_STARTUP, 10000, nullptr);
+            return 0;
+        case WM_APP_ENGINE_FAILED:
+            KillTimer(hwnd, IDT_ENGINE_STARTUP);
+            g_startupPhase = 0;
+            setStatus(L"Engine launch failed; see Console.");
+            return 0;
         case WM_APP_ENGINE_LINE: {
-            std::string* line = reinterpret_cast<std::string*>(lParam);
-            if (line) {
-                handleEngineLine(*line);
-                delete line;
+            auto* line = reinterpret_cast<EngineLine*>(lParam);
+            appendConsole(std::wstring(line->error ? L"<< stderr: " : L"<< ") + widen(line->text));
+            if (line->error) {
+                g_stderrLines.push_back(widen(line->text));
+                if (g_stderrLines.size() > 200) g_stderrLines.erase(g_stderrLines.begin());
+            } else {
+                if (line->text == "uciok" && g_startupPhase == 1) {
+                    g_uciTime = line->time;
+                    auto ms = std::chrono::duration<double, std::milli>(g_uciTime - g_spawnTime).count();
+                    wchar_t timing[128]; swprintf(timing, 128, L"spawn -> uciok: %.3f ms", ms);
+                    appendConsole(timing);
+                    g_startupPhase = 2;
+                    SetTimer(hwnd, IDT_ENGINE_STARTUP, 10000, nullptr);
+                } else if (line->text == "readyok" && g_startupPhase == 2) {
+                    auto ms = std::chrono::duration<double, std::milli>(line->time - g_uciTime).count();
+                    auto total = std::chrono::duration<double, std::milli>(line->time - g_spawnTime).count();
+                    wchar_t timing[160]; swprintf(timing, 160, L"uciok -> readyok: %.3f ms; spawn -> readyok: %.3f ms", ms, total);
+                    appendConsole(timing);
+                    g_startupPhase = 0;
+                }
+                handleEngineLine(line->text);
             }
+            delete line;
             return 0;
         }
         case WM_APP_ENGINE_EXIT:
             KillTimer(hwnd, IDT_ENGINE_STARTUP);
+            g_startupPhase = 0;
+            appendConsole(L"Engine stdout closed (process exited or closed its output).");
             g_engineReady = false;
             g_engineThinking = false;
             g_awaitingPerft = false;
@@ -1935,19 +2082,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand) {
     ShowWindow(g_hwnd, showCommand);
     UpdateWindow(g_hwnd);
 
-    if (!startEngine()) {
-        MessageBoxW(g_hwnd,
-                    L"The GUI needs the Fairy-Stockfish engine to run.\n\n"
-                    L"Build it with build-windows.cmd, or place the engine executable "
-                    L"next to this GUI.",
-                    L"Fairy-Stockfish GUI", MB_OK | MB_ICONERROR);
-        DestroyWindow(g_hwnd);
-    } else {
-        MSG msg;
-        while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-            TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    if (!startEngine())
+        setStatus(L"Engine launch failed; see Console.");
+    MSG msg;
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
     return 0;
