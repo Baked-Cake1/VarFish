@@ -179,7 +179,7 @@ pushd "%ROOT%"
 if errorlevel 1 exit /b 1
 echo.
 echo Building the Fairy-Stockfish graphical interface...
-cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /I"%ROOT%\src" /Fe"%OUT%\Fairy-Stockfish-GUI.staged.exe" gui\FairyStockfishGui.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib
+cl.exe /nologo /std:c++17 /O2 /EHsc /MT /utf-8 /DUNICODE /D_UNICODE /DWIN32 /D_WINDOWS /I"%ROOT%\src" /Fe"%OUT%\Fairy-Stockfish-GUI.staged.exe" gui\FairyStockfishGui.cpp /link /SUBSYSTEM:WINDOWS user32.lib gdi32.lib comctl32.lib comdlg32.lib shell32.lib msimg32.lib winmm.lib
 set "BUILD_RC=%ERRORLEVEL%"
 popd
 if not "%BUILD_RC%"=="0" (
