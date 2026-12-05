@@ -17,3 +17,34 @@ Launch `build\windows\Fairy-Stockfish-GUI.exe`; it starts the adjacent `fairy-st
 To test the engine interactively, open Command Prompt or the Visual Studio Developer Command Prompt, run `cd /d path\to\build\windows`, then run `fairy-stockfish-largeboards.exe`. Type `uci` and press Enter; the engine should respond with its UCI options and `uciok`. The engine is explicitly linked as a console application so it accepts keyboard input when run directly.
 
 The GUI communicates with the engine over its standard UCI input/output pipes. Source: `FairyStockfishGui.cpp`.
+
+## Engine console and startup
+
+The **Console** button shows or hides the docked log; **Clear** clears its
+visible contents. The panel follows new output automatically and retains up to
+roughly one million characters. It shows the resolved executable, launch PID
+or Windows error, commands, and separate stdout/stderr lines. Times in brackets
+are local display times; the spawn-to-`uciok` and `uciok`-to-`readyok` intervals
+use a monotonic high-resolution clock. If either response takes more than ten
+seconds, the log warns and repeats the most recent 200 stderr lines. This is a
+warning, not a cancellation: a slow engine can still finish starting. Clear
+only clears the display, not the stderr history used in a warning.
+
+The GUI launches one engine with `CREATE_NO_WINDOW`, and reads both output
+pipes independently. Writes and process setup run off the window thread. The
+engine controls its own output buffering: the bundled engine flushes UCI
+responses, but a third-party engine must also flush complete lines. The GUI
+loads a neighboring `variants.ini` *before* `uci` so the advertised variant
+list includes it. Consequently a slow variant load delays `uciok`; the engine
+also initializes its tables, threads, and default NNUE before entering its UCI
+loop. The GUI sets a discovered NNUE file before `isready`, so the second
+interval includes that option's processing. No recursive directory scan or
+engine respawn is performed (only a few fixed executable locations and one
+`nn-*.nnue` lookup beside the engine).
+
+For Windows verification, run the GUI and confirm that the console displays
+`load variants.ini` (when present), `uci`, `uciok`, `isready`, and `readyok` in
+order, with timings and a responsive window. A test UCI executable that delays
+`uciok` or `readyok` for over ten seconds and writes to stderr can be selected
+through the engine picker to check each warning and recovery. Also check that
+hiding/showing and clearing the console do not interrupt a running game.
