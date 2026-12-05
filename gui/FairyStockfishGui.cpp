@@ -23,6 +23,7 @@
 #include <commdlg.h>
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -65,7 +66,8 @@ enum {
     IDC_CONSOLE_CLEAR,
     IDC_CONSOLE,
     IDC_HAND_BASE = 2000,
-    IDT_ENGINE_STARTUP = 3001
+    IDT_ENGINE_STARTUP = 3001,
+    IDT_ENGINE_PROBE
 };
 
 const UINT WM_APP_ENGINE_LINE = WM_APP + 1;
@@ -74,7 +76,7 @@ const UINT WM_APP_ENGINE_LOG = WM_APP + 3;
 const UINT WM_APP_ENGINE_LAUNCHED = WM_APP + 4;
 const UINT WM_APP_ENGINE_FAILED = WM_APP + 5;
 using Clock = std::chrono::steady_clock;
-struct EngineLine { std::string text; bool error; Clock::time_point time; };
+struct EngineLine { std::string text; std::string raw; bool error; Clock::time_point time; };
 
 struct Cell {
     bool empty = true;
@@ -101,6 +103,7 @@ bool g_consoleVisible = true;
 std::vector<std::wstring> g_stderrLines;
 Clock::time_point g_spawnTime, g_uciTime;
 int g_startupPhase = 0;
+std::atomic<bool> g_uciReceived{false};
 
 HANDLE g_engineProcess = nullptr;
 HANDLE g_engineIn = nullptr;   // write end of the engine's stdin
@@ -112,7 +115,8 @@ HANDLE g_writerThread = nullptr;
 HANDLE g_startThread = nullptr;
 std::mutex g_queueMutex;
 std::condition_variable g_queueChanged;
-std::deque<std::string> g_commands;
+struct EngineCommand { std::string text; bool probe; };
+std::deque<EngineCommand> g_commands;
 bool g_writerStopping = false;
 std::wstring g_engineDir;
 std::string g_evalFile;
@@ -347,17 +351,34 @@ void appendConsole(const std::wstring& text) {
     SendMessageW(g_console, EM_SCROLLCARET, 0, 0);
 }
 
-void sendEngine(const std::string& command) {
+// Escape the actual bytes, including line endings and non-ASCII bytes, without
+// changing the protocol line subsequently passed to the parser.
+std::wstring escapeBytes(const std::string& bytes) {
+    static const wchar_t hex[] = L"0123456789ABCDEF";
+    std::wstring result = L"\"";
+    for (unsigned char c : bytes) {
+        if (c == '\r') result += L"\\r";
+        else if (c == '\n') result += L"\\n";
+        else if (c == '\t') result += L"\\t";
+        else if (c == '\\') result += L"\\\\";
+        else if (c == '"') result += L"\\\"";
+        else if (c >= 32 && c < 127) result += static_cast<wchar_t>(c);
+        else { result += L"\\x"; result += hex[c >> 4]; result += hex[c & 15]; }
+    }
+    return result + L"\"";
+}
+
+void sendEngine(const std::string& command, bool probe = false) {
     std::lock_guard<std::mutex> lock(g_queueMutex);
     if (g_writerStopping) return;
-    g_commands.push_back(command);
+    g_commands.push_back({command, probe});
     g_queueChanged.notify_one();
 }
 
 DWORD WINAPI writerThreadProc(LPVOID input) {
     HANDLE pipe = static_cast<HANDLE>(input);
     for (;;) {
-        std::string command;
+        EngineCommand command;
         {
             std::unique_lock<std::mutex> lock(g_queueMutex);
             g_queueChanged.wait(lock, [] { return g_writerStopping || !g_commands.empty(); });
@@ -365,19 +386,28 @@ DWORD WINAPI writerThreadProc(LPVOID input) {
             command = g_commands.front();
             g_commands.pop_front();
         }
-        postLog(L">> " + widen(command));
-        // WriteFile writes directly to the anonymous pipe; there is no user-space
-        // stream buffer to flush (FlushFileBuffers would wait for the child to read).
-        std::string data = command + "\n";
+        // The response may have arrived while the probe was waiting in the queue.
+        if (command.probe && g_uciReceived.load()) {
+            postLog(L"[diagnostic] uci probe cancelled: uciok already received");
+            continue;
+        }
+        postLog(L">> " + widen(command.text));
+        // WriteFile writes raw bytes directly to the anonymous pipe; there is no
+        // userspace stream buffer to flush. FlushFileBuffers would wait for the
+        // child to consume the bytes and can hang while it initializes.
+        std::string data = command.text + "\r\n";
         size_t offset = 0;
         while (offset < data.size()) {
             DWORD written = 0;
             if (!WriteFile(pipe, data.data() + offset, static_cast<DWORD>(data.size() - offset), &written, nullptr) || !written) {
-                postLog(L"stdin write failed (Windows error " + std::to_wstring(GetLastError()) + L")");
+                DWORD error = GetLastError();
+                postLog(L"stdin write failed after " + std::to_wstring(offset) + L" bytes (Windows error " + std::to_wstring(error) + L")");
                 return 0;
             }
             offset += written;
         }
+        postLog(L"[stdin] wrote " + std::to_wstring(offset) + L" bytes: " + escapeBytes(data));
+        if (command.probe) postLog(L"[diagnostic] re-sent uci");
     }
     return 0;
 }
@@ -389,19 +419,31 @@ DWORD WINAPI readerThreadProc(LPVOID arg) {
     char buffer[4096];
     std::string pending;
     DWORD read = 0;
-    auto deliver = [&](const std::string& line) {
-        auto* item = new EngineLine{line, args.error, Clock::now()};
+    auto deliver = [&](std::string raw) {
+        std::string line = raw;
+        if (!line.empty() && line.back() == '\n') line.pop_back();
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (!args.error && line == "uciok") g_uciReceived.store(true);
+        auto* item = new EngineLine{line, raw, args.error, Clock::now()};
         if (!PostMessageW(g_hwnd, WM_APP_ENGINE_LINE, 0, reinterpret_cast<LPARAM>(item)))
             delete item;
     };
-    while (ReadFile(args.pipe, buffer, sizeof(buffer), &read, nullptr) && read > 0) {
+    for (;;) {
+        BOOL ok = ReadFile(args.pipe, buffer, sizeof(buffer), &read, nullptr);
+        if (!ok || !read) {
+            DWORD error = ok ? ERROR_SUCCESS : GetLastError();
+            postLog(std::wstring(args.error ? L"[stderr]" : L"[stdout]") +
+                    L" reader ended (Windows error " + std::to_wstring(error) + L")");
+            break;
+        }
+        postLog(std::wstring(args.error ? L"[stderr] read " : L"[stdout] read ") +
+                std::to_wstring(read) + L" bytes");
         pending.append(buffer, read);
         size_t pos;
         while ((pos = pending.find('\n')) != std::string::npos) {
-            std::string line = pending.substr(0, pos);
+            std::string raw = pending.substr(0, pos + 1);
             pending.erase(0, pos + 1);
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            deliver(line);
+            deliver(raw);
         }
     }
     if (!pending.empty()) deliver(pending);
@@ -469,6 +511,8 @@ DWORD WINAPI startEngineThread(LPVOID parameter) {
     CloseHandle(pi.hThread);
     g_spawnTime = spawn;
     postLog(L"Process launched, PID " + std::to_wstring(pi.dwProcessId));
+    // Enqueue the initial command before the UI can schedule a retry.
+    sendEngine("uci");
     PostMessageW(g_hwnd, WM_APP_ENGINE_LAUNCHED, 0, 0);
     auto startReader = [](HANDLE pipe, bool isError) -> HANDLE {
         auto* args = new ReaderArgs{pipe, isError};
@@ -485,8 +529,6 @@ DWORD WINAPI startEngineThread(LPVOID parameter) {
         PostMessageW(g_hwnd, WM_APP_ENGINE_FAILED, 0, 0);
         return 0;
     }
-    // UCI must be the first command, before loading any optional resources.
-    sendEngine("uci");
     return 0;
 }
 
@@ -520,6 +562,7 @@ void shutdownEngine() {
     if (g_shuttingDown) return;
     g_shuttingDown = true;
     KillTimer(g_hwnd, IDT_ENGINE_STARTUP);
+    KillTimer(g_hwnd, IDT_ENGINE_PROBE);
     if (g_startThread) { WaitForSingleObject(g_startThread, INFINITE); CloseHandle(g_startThread); g_startThread = nullptr; }
     {
         std::lock_guard<std::mutex> lock(g_queueMutex);
@@ -1985,7 +2028,13 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
             drawOwnerItem(reinterpret_cast<const DRAWITEMSTRUCT*>(lParam));
             return TRUE;
         case WM_TIMER:
-            if (wParam == IDT_ENGINE_STARTUP && g_startupPhase) {
+            if (wParam == IDT_ENGINE_PROBE) {
+                KillTimer(hwnd, IDT_ENGINE_PROBE);
+                if (g_startupPhase == 1 && !g_uciReceived.load()) {
+                    appendConsole(L"[diagnostic] no uciok after 2 seconds; queueing one uci retry");
+                    sendEngine("uci", true);
+                }
+            } else if (wParam == IDT_ENGINE_STARTUP && g_startupPhase) {
                 KillTimer(hwnd, IDT_ENGINE_STARTUP);
                 appendConsole(std::wstring(L"WARNING: 10 seconds waiting for ") + (g_startupPhase == 1 ? L"uciok" : L"readyok") + L". Captured stderr:");
                 if (g_stderrLines.empty()) appendConsole(L"(no stderr received)");
@@ -2029,20 +2078,26 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
         case WM_APP_ENGINE_LAUNCHED:
             g_startupPhase = 1;
             SetTimer(hwnd, IDT_ENGINE_STARTUP, 10000, nullptr);
+            SetTimer(hwnd, IDT_ENGINE_PROBE, 2000, nullptr);
             return 0;
         case WM_APP_ENGINE_FAILED:
             KillTimer(hwnd, IDT_ENGINE_STARTUP);
+            KillTimer(hwnd, IDT_ENGINE_PROBE);
             g_startupPhase = 0;
             setStatus(L"Engine launch failed; see Console.");
             return 0;
         case WM_APP_ENGINE_LINE: {
             auto* line = reinterpret_cast<EngineLine*>(lParam);
             appendConsole(std::wstring(line->error ? L"<< stderr: " : L"<< ") + widen(line->text));
+            appendConsole(std::wstring(line->error ? L"[stderr line " : L"[stdout line ") +
+                          std::to_wstring(line->raw.size()) + L" bytes] " + escapeBytes(line->raw));
             if (line->error) {
                 g_stderrLines.push_back(widen(line->text));
                 if (g_stderrLines.size() > 200) g_stderrLines.erase(g_stderrLines.begin());
             } else {
+                bool duplicateUci = line->text == "uciok" && g_startupPhase == 2;
                 if (line->text == "uciok" && g_startupPhase == 1) {
+                    KillTimer(hwnd, IDT_ENGINE_PROBE);
                     g_uciTime = line->time;
                     auto ms = std::chrono::duration<double, std::milli>(g_uciTime - g_spawnTime).count();
                     wchar_t timing[128]; swprintf(timing, 128, L"spawn -> uciok: %.3f ms", ms);
@@ -2056,13 +2111,17 @@ LRESULT CALLBACK windowProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
                     appendConsole(timing);
                     g_startupPhase = 0;
                 }
-                handleEngineLine(line->text);
+                if (duplicateUci)
+                    appendConsole(L"[diagnostic] ignored duplicate uciok from startup probe");
+                else
+                    handleEngineLine(line->text);
             }
             delete line;
             return 0;
         }
         case WM_APP_ENGINE_EXIT:
             KillTimer(hwnd, IDT_ENGINE_STARTUP);
+            KillTimer(hwnd, IDT_ENGINE_PROBE);
             g_startupPhase = 0;
             appendConsole(L"Engine stdout closed (process exited or closed its output).");
             g_engineReady = false;
