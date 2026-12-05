@@ -30,21 +30,33 @@ seconds, the log warns and repeats the most recent 200 stderr lines. This is a
 warning, not a cancellation: a slow engine can still finish starting. Clear
 only clears the display, not the stderr history used in a warning.
 
-The GUI launches one engine with `CREATE_NO_WINDOW`, and reads both output
-pipes independently. Writes and process setup run off the window thread. The
-engine controls its own output buffering: the bundled engine flushes UCI
-responses, but a third-party engine must also flush complete lines. The GUI
-loads a neighboring `variants.ini` *before* `uci` so the advertised variant
-list includes it. Consequently a slow variant load delays `uciok`; the engine
-also initializes its tables, threads, and default NNUE before entering its UCI
-loop. The GUI sets a discovered NNUE file before `isready`, so the second
-interval includes that option's processing. No recursive directory scan or
-engine respawn is performed (only a few fixed executable locations and one
-`nn-*.nnue` lookup beside the engine).
+The GUI launches one engine with `CREATE_NO_WINDOW` and sets its working
+directory to the engine folder. It reads stdout and stderr independently;
+process setup and writes run off the window thread. Each command is written
+with a newline directly to the Windows pipe, without a userspace output buffer
+to flush. The engine controls its own output buffering: the bundled engine
+flushes UCI responses, but a third-party engine must also flush complete lines.
+
+The first command is `uci`. After `uciok`, the GUI sets `VariantPath` to an
+adjacent `variants.ini` and `EvalFile` to a discovered adjacent NNUE file,
+when present, using absolute paths, then sends `isready`. The engine initializes
+its tables, threads, and default NNUE before entering its UCI loop, so a slow
+`uciok` can still reflect initialization before it reads any commands. Loading
+these optional files is reflected in the `uciok`-to-`readyok` interval. The
+GUI requests `uci` once more *after* `readyok` when a variants file was loaded,
+to refresh the variant list, since `VariantPath` does not print updated options.
+The engine is not respawned. There is no recursive scan: only a few fixed
+executable locations and one `nn-*.nnue` lookup beside the engine. The engine
+uses narrow Windows paths; the GUI prefers short path aliases and otherwise the
+system ANSI code page. If a path cannot be represented, it is skipped with a
+console warning instead of being silently corrupted.
 
 For Windows verification, run the GUI and confirm that the console displays
-`load variants.ini` (when present), `uci`, `uciok`, `isready`, and `readyok` in
-order, with timings and a responsive window. A test UCI executable that delays
-`uciok` or `readyok` for over ten seconds and writes to stderr can be selected
-through the engine picker to check each warning and recovery. Also check that
-hiding/showing and clearing the console do not interrupt a running game.
+`uci`, `uciok`, optional `setoption name VariantPath value ...` and
+`setoption name EvalFile value ...`, `isready`, and `readyok`, in that order.
+When a variants file is present, check that the subsequent `uci`/`uciok` refresh
+populates its custom variants. Also test with neither file present and with
+paths containing spaces. A test UCI executable that delays `uciok` or `readyok`
+for over ten seconds and writes to stderr can be selected through the engine
+picker to check each warning and recovery. Check that hiding/showing and clearing
+the console do not interrupt a running game.

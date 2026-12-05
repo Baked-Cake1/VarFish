@@ -115,7 +115,8 @@ std::condition_variable g_queueChanged;
 std::deque<std::string> g_commands;
 bool g_writerStopping = false;
 std::wstring g_engineDir;
-std::wstring g_evalFile;
+std::string g_evalFile;
+std::string g_variantsFile;
 
 bool g_started = false;
 bool g_reloading = false;
@@ -204,16 +205,28 @@ std::string narrow(const std::wstring& w) {
 }
 
 std::string narrowPath(const std::wstring& path) {
-    // The engine's Windows file APIs consume narrow paths. Prefer the legacy
-    // 8.3 alias so paths under non-ASCII Windows user names remain usable.
+    // The engine opens narrow Windows paths. Use the short alias when available,
+    // then the system ANSI code page, but never silently substitute characters.
+    std::wstring candidate = path;
     DWORD needed = GetShortPathNameW(path.c_str(), nullptr, 0);
     if (needed > 0) {
         std::vector<wchar_t> shortPath(needed);
         DWORD written = GetShortPathNameW(path.c_str(), shortPath.data(), needed);
         if (written > 0 && written < needed)
-            return narrow(std::wstring(shortPath.data(), written));
+            candidate.assign(shortPath.data(), written);
     }
-    return narrow(path);
+    bool utf8 = GetACP() == CP_UTF8;
+    BOOL usedDefault = FALSE;
+    DWORD flags = utf8 ? 0 : WC_NO_BEST_FIT_CHARS;
+    BOOL* used = utf8 ? nullptr : &usedDefault;
+    int bytes = WideCharToMultiByte(CP_ACP, flags, candidate.c_str(), -1,
+                                    nullptr, 0, nullptr, used);
+    if (!bytes || usedDefault) return "";
+    std::vector<char> result(bytes);
+    if (!WideCharToMultiByte(CP_ACP, flags, candidate.c_str(), -1,
+                             result.data(), bytes, nullptr, used) || usedDefault)
+        return "";
+    return std::string(result.data());
 }
 
 std::string trim(const std::string& s) {
@@ -353,6 +366,8 @@ DWORD WINAPI writerThreadProc(LPVOID input) {
             g_commands.pop_front();
         }
         postLog(L">> " + widen(command));
+        // WriteFile writes directly to the anonymous pipe; there is no user-space
+        // stream buffer to flush (FlushFileBuffers would wait for the child to read).
         std::string data = command + "\n";
         size_t offset = 0;
         while (offset < data.size()) {
@@ -399,9 +414,22 @@ DWORD WINAPI startEngineThread(LPVOID parameter) {
     std::wstring exe = *static_cast<std::wstring*>(parameter);
     delete static_cast<std::wstring*>(parameter);
     size_t slash = exe.find_last_of(L"\\/");
-    g_engineDir = slash == std::wstring::npos ? L"." : exe.substr(0, slash);
-    g_evalFile = findNetIn(g_engineDir);
-    postLog(g_evalFile.empty() ? L"No adjacent nn-*.nnue found." : L"Adjacent NNUE: " + g_evalFile);
+    // Preserve the root separator for an executable directly under C:\\ .
+    g_engineDir = slash == 2 && exe.size() > 1 && exe[1] == L':'
+                      ? exe.substr(0, 3) : exe.substr(0, slash);
+    std::wstring net = findNetIn(g_engineDir);
+    if (!net.empty()) {
+        std::wstring path = g_engineDir + L"\\" + net;
+        g_evalFile = narrowPath(path);
+        postLog(g_evalFile.empty() ? L"NNUE path cannot be encoded for the engine: " + path
+                                   : L"Adjacent NNUE: " + path);
+    } else postLog(L"No adjacent nn-*.nnue found.");
+    std::wstring variantsPath = g_engineDir + L"\\variants.ini";
+    if (fileExists(variantsPath)) {
+        g_variantsFile = narrowPath(variantsPath);
+        if (g_variantsFile.empty())
+            postLog(L"Variant path cannot be encoded for the engine: " + variantsPath);
+    } else postLog(L"No variants.ini beside engine; using built-in variants.");
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE inRead = nullptr, inWrite = nullptr, outRead = nullptr, outWrite = nullptr;
     HANDLE errRead = nullptr, errWrite = nullptr;
@@ -457,10 +485,7 @@ DWORD WINAPI startEngineThread(LPVOID parameter) {
         PostMessageW(g_hwnd, WM_APP_ENGINE_FAILED, 0, 0);
         return 0;
     }
-    // Loading before uci ensures the advertised variant list includes the file.
-    std::wstring variantsPath = g_engineDir + L"\\variants.ini";
-    if (fileExists(variantsPath)) sendEngine("load variants.ini");
-    else postLog(L"No variants.ini beside engine; using built-in variants.");
+    // UCI must be the first command, before loading any optional resources.
     sendEngine("uci");
     return 0;
 }
@@ -470,7 +495,16 @@ bool startEngine() {
     if (exe.empty()) { appendConsole(L"No engine executable selected."); return false; }
     wchar_t full[MAX_PATH];
     DWORD n = GetFullPathNameW(exe.c_str(), MAX_PATH, full, nullptr);
-    if (n && n < MAX_PATH) exe = full;
+    if (!n) {
+        appendConsole(L"Could not resolve the engine executable (Windows error " +
+                      std::to_wstring(GetLastError()) + L")");
+        return false;
+    }
+    if (n >= MAX_PATH) {
+        appendConsole(L"Engine executable path is too long.");
+        return false;
+    }
+    exe = full;
     appendConsole(L"Engine executable: " + exe);
     auto* path = new std::wstring(exe);
     g_startThread = CreateThread(nullptr, 0, startEngineThread, path, 0, nullptr);
@@ -1069,20 +1103,30 @@ void handleEngineLine(const std::string& line) {
         populateVariants();
         if (g_reloading) {
             g_reloading = false;
+            g_engineReady = true;
             doNewGame();
         } else if (!g_started) {
+            if (!g_variantsFile.empty())
+                sendEngine("setoption name VariantPath value " + g_variantsFile);
             if (!g_evalFile.empty())
-                sendEngine("setoption name EvalFile value " + narrow(g_evalFile));
+                sendEngine("setoption name EvalFile value " + g_evalFile);
             sendEngine("isready");
         }
         return;
     }
     if (line == "readyok") {
         KillTimer(g_hwnd, IDT_ENGINE_STARTUP);
-        g_engineReady = true;
         if (!g_started) {
             g_started = true;
-            doNewGame();
+            if (!g_variantsFile.empty()) {
+                // VariantPath updates the engine's option list but does not print
+                // it. Request it again only after the initial readyok.
+                g_reloading = true;
+                sendEngine("uci");
+            } else {
+                g_engineReady = true;
+                doNewGame();
+            }
         }
         return;
     }
@@ -1884,8 +1928,15 @@ void onCommand(WPARAM wParam, LPARAM lParam) {
         ofn.lpstrTitle = L"Load a variant configuration file";
         ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
         if (GetOpenFileNameW(&ofn)) {
+            std::string path = narrowPath(file);
+            if (path.empty()) {
+                setStatus(L"Variant path cannot be encoded for the engine; see Console.");
+                appendConsole(L"Variant path cannot be encoded for the engine: " + std::wstring(file));
+                return;
+            }
+            g_engineReady = false;
             g_reloading = true;
-            sendEngine("load " + narrowPath(file));
+            sendEngine("setoption name VariantPath value " + path);
             sendEngine("uci");
         }
     } else if (id == IDC_VARIANT && notification == CBN_SELCHANGE) {
